@@ -21,6 +21,7 @@ pub fn child(handoff_fd: u64, channel_fd: u64) -> Result<()> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || { let _ = tx.send(check_startup_waits()); });
     rx.recv_timeout(std::time::Duration::from_secs(10)).context("Windows thread startup timeout")??;
+    pengvin_loader::check_windows_seh().context("Windows title exception dispatch")?;
     pengvin_loader::check_windows_tls().context("Windows title TLS")?;
     // SAFETY: Spec transfers ownership of the child's inherited pipe handle.
     let mut writer = unsafe { File::from_raw_handle(channel_fd as usize as *mut _) };
@@ -100,6 +101,7 @@ fn round_trip() -> Result<()> {
     reader.read_exact(&mut received)?;
     ensure!(received == ACK, "return pipe contents did not match");
     eprintln!("Windows CREATE_SUSPENDED / nested resume / wait-all OK");
+    eprintln!("Windows SEH / thread name / vectored handler / resume / backtrace OK");
     eprintln!("Windows host / title TLS slot zero / two threads OK");
     Ok(())
 }

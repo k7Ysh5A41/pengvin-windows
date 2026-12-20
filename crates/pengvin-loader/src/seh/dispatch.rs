@@ -8,7 +8,10 @@ use super::table;
 use super::unwind::{Memory, Process, virtual_unwind};
 use super::*;
 
-pub(crate) unsafe extern "C" fn raise_exception(caller: &mut Context) -> ! {
+// The entry stubs in frames.rs save the Win64 arguments, then pass
+// &Context in RDI on both hosts. Windows' default C ABI would instead
+// read RCX, which still holds the title's first argument (e.g. 0x406d1388).
+pub(crate) unsafe extern "sysv64" fn raise_exception(caller: &mut Context) -> ! {
     let count = (caller.gpr[R8] as u32).min(15) as usize;
     let arguments = caller.gpr[R9] as *const usize;
     let mut information = [0usize; 15];
@@ -22,7 +25,7 @@ pub(crate) unsafe extern "C" fn raise_exception(caller: &mut Context) -> ! {
     unsafe { dispatch(&mut record, caller, None) }
 }
 
-pub(crate) unsafe extern "C" fn rtl_raise_exception(caller: &mut Context) -> ! {
+pub(crate) unsafe extern "sysv64" fn rtl_raise_exception(caller: &mut Context) -> ! {
     // SAFETY: the caller's record.
     let Some(record) = (unsafe { (caller.gpr[RCX] as *mut ExceptionRecord).as_mut() }) else {
         report::abort("RtlRaiseException without a record")
@@ -145,7 +148,7 @@ fn bounds() -> (u64, u64) {
     crate::teb_peb::stack_range().map_or((0, u64::MAX), |(low, high)| (low as u64, high as u64))
 }
 
-pub(crate) unsafe extern "C" fn rtl_unwind_ex(caller: &mut Context) -> ! {
+pub(crate) unsafe extern "sysv64" fn rtl_unwind_ex(caller: &mut Context) -> ! {
     let memory = Process::new();
     let stack = |n: u64| memory.read(caller.rsp() + 0x20 + 8 * n).unwrap_or(0);
     let (scratch, history) = (stack(0) as *mut Context, stack(1) as *mut c_void);
@@ -153,7 +156,7 @@ pub(crate) unsafe extern "C" fn rtl_unwind_ex(caller: &mut Context) -> ! {
     unsafe { unwind(caller.gpr[RCX], caller.gpr[RDX], caller.gpr[R8] as *mut ExceptionRecord, caller.gpr[R9], caller, scratch, history) }
 }
 
-pub(crate) unsafe extern "C" fn rtl_unwind(caller: &mut Context) -> ! {
+pub(crate) unsafe extern "sysv64" fn rtl_unwind(caller: &mut Context) -> ! {
     // SAFETY: as above.
     unsafe {
         let (frame, ip, record, value) = (caller.gpr[RCX], caller.gpr[RDX], caller.gpr[R8] as *mut ExceptionRecord, caller.gpr[R9]);
@@ -318,7 +321,7 @@ pub(super) unsafe fn jump(context: &mut Context, buffer: *const u8) {
     }
 }
 
-pub(crate) unsafe extern "C" fn capture_stack_back_trace(caller: &mut Context) -> u64 {
+pub(crate) unsafe extern "sysv64" fn capture_stack_back_trace(caller: &mut Context) -> u64 {
     let (skip, count) = (caller.gpr[RCX] as u32 as usize, caller.gpr[RDX] as u32 as usize);
     let (out, hash) = (caller.gpr[R8] as *mut usize, caller.gpr[R9] as *mut u32);
     if out.is_null() {

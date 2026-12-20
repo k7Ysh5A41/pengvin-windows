@@ -67,3 +67,75 @@ pub(crate) fn export(function: &str) -> Option<*const c_void> {
         _ => None,
     }
 }
+
+/// Run only in the disposable check child, with no title handlers installed.
+/// Enter through the same Win64 exports as a DLL raising a thread-name notification.
+#[cfg(any(windows, test))]
+pub fn check_windows_seh() -> anyhow::Result<()> {
+    use super::{EXCEPTION_CONTINUE_EXECUTION, ExceptionPointers, ExceptionRecord};
+    use anyhow::{Context, ensure};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const THREAD_NAME: u32 = 0x406d_1388;
+    const SECOND: u32 = 0xe000_1234;
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    static NAME: &std::ffi::CStr = c"PengVIn check";
+
+    // THREADNAME_INFO packs the 32-bit thread id and flags into the third word.
+    let args = [0x1000usize, NAME.as_ptr() as usize, u32::MAX as usize];
+    unsafe extern "win64" fn observe(pointers: *mut ExceptionPointers) -> i32 {
+        // SAFETY: synchronous delivery of the live record and caller context.
+        let (r, c) = unsafe { (&*(*pointers).record, &*(*pointers).context) };
+        if r.address != 0 && r.address == c.rip as usize && c.rsp() != 0 && r.flags == 0 {
+            match r.code {
+                THREAD_NAME if r.count == 3 && r.information[..3] == [0x1000, NAME.as_ptr() as usize, u32::MAX as usize] => {
+                    SEEN.fetch_or(1, Ordering::Relaxed);
+                }
+                SECOND if r.count == 1 && r.information[0] == 42 => {
+                    SEEN.fetch_or(2, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        }
+        EXCEPTION_CONTINUE_EXECUTION
+    }
+
+    let entry = |name| super::export(name).with_context(|| format!("missing {name}"));
+    // SAFETY: these are the Win64 signatures of the named title exports.
+    let (raise, rtl, trace) = unsafe {
+        (
+            std::mem::transmute::<_, unsafe extern "win64" fn(u32, u32, u32, *const usize)>(entry("RaiseException")?),
+            std::mem::transmute::<_, unsafe extern "win64" fn(*mut ExceptionRecord)>(entry("RtlRaiseException")?),
+            std::mem::transmute::<_, unsafe extern "win64" fn(u32, u32, *mut usize, *mut u32) -> u16>(
+                entry("RtlCaptureStackBackTrace")?,
+            ),
+        )
+    };
+    SEEN.store(0, Ordering::Relaxed);
+    let handler = add_vectored_exception_handler(1, observe as *mut c_void);
+    ensure!(!handler.is_null(), "registering the check handler");
+    let mut record = ExceptionRecord::new(SECOND, 0, 0, &[42]);
+    // SAFETY: all argument words and the record outlive both synchronous calls.
+    unsafe {
+        raise(THREAD_NAME, 0, args.len() as u32, args.as_ptr());
+        rtl(&mut record);
+    }
+    ensure!(remove_vectored_exception_handler(handler) == 1, "removing the check handler");
+    ensure!(SEEN.load(Ordering::Relaxed) == 3, "exception arguments or return context");
+
+    let mut pc = 0;
+    let mut hash = 0;
+    // SAFETY: space for one return address and its hash.
+    let n = unsafe { trace(0, 1, &mut pc, &mut hash) };
+    ensure!(n == 1 && pc != 0 && hash == pc as u32, "caller backtrace");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn thread_name_reaches_the_handler_and_resumes() {
+    super::tests::passed(super::tests::own_process(
+        "seh::vectored::thread_name_reaches_the_handler_and_resumes",
+        || check_windows_seh().unwrap(),
+    ));
+}

@@ -100,6 +100,8 @@ pub use seh::table::{FunctionCallback, add_function_table, delete_function_table
 pub use seh::RuntimeFunction;
 pub use seh::offline::Frames as TitleFrames;
 pub use seh::vectored::{HostHandler, add_host_exception_handler};
+#[cfg(windows)]
+pub use seh::vectored::check_windows_seh;
 pub use iat_resolver::{NativeBindReport, resolve_imports, slice_export};
 pub use title_tls::remember as remember_title_tls;
 pub use title_tls::index as title_tls_index;

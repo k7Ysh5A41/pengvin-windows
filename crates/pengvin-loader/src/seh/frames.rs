@@ -402,15 +402,22 @@ frames_asm!(
     fault = sym super::fault::dispatch_fault,
 );
 
-unsafe extern "C" {
+// Imports called by the title use Win64. These declarations only expose
+// the entry addresses, which the assembly stubs receive directly.
+unsafe extern "win64" {
     fn pengvin_seh_capture_context();
-    fn pengvin_seh_restore(context: *const Context) -> !;
-    fn pengvin_seh_restore_xstate(context: *const Context, state: *const u8, xsave: u32) -> !;
     fn pengvin_seh_raise_exception();
     fn pengvin_seh_rtl_raise_exception();
     fn pengvin_seh_rtl_unwind_ex();
     fn pengvin_seh_rtl_unwind();
     fn pengvin_seh_back_trace();
+}
+
+// Private assembly helpers consume RDI (and RSI, EDX for xstate).
+// The handler invoked by a call frame still receives Win64 arguments.
+unsafe extern "sysv64" {
+    fn pengvin_seh_restore(context: *const Context) -> !;
+    fn pengvin_seh_restore_xstate(context: *const Context, state: *const u8, xsave: u32) -> !;
     fn pengvin_seh_call_exception(call: *const Call) -> u64;
     fn pengvin_seh_call_unwind(call: *const Call) -> u64;
     fn pengvin_seh_call_frame(call: *const Call) -> u64;
@@ -482,7 +489,7 @@ unsafe extern "win64" fn rtl_restore_context(context: *mut Context, record: *mut
 }
 
 pub(crate) fn export(function: &str) -> Option<*const c_void> {
-    let entry: unsafe extern "C" fn() = match function {
+    let entry: unsafe extern "win64" fn() = match function {
         "RtlCaptureContext" => pengvin_seh_capture_context,
         "RaiseException" => pengvin_seh_raise_exception,
         "RtlRaiseException" => pengvin_seh_rtl_raise_exception,
