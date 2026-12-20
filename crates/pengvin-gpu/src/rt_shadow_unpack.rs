@@ -296,8 +296,8 @@ pub fn record(list: *const c_void, packed: *const c_void, target: *const c_void)
 
 // ------------------------------------------------------------------------------------------- the composite
 
-static SCAN_SPV: &[u8] = include_bytes!("rt_shadow_composite/scan.spv");
-static RESOLVE_SPV: &[u8] = include_bytes!("rt_shadow_composite/resolve.spv");
+static SCAN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rt_shadow_scan.raw.spv"));
+static RESOLVE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rt_shadow_resolve.raw.spv"));
 /// Atlas slots and tile maps are 8x8 texels per tile.
 const TILE: u32 = 8;
 const SCAN_GROUP: u32 = 16;

@@ -102,6 +102,12 @@ pub fn on_failure(report: fn(&str) -> !) {
     d3d12x::on_failure(report);
 }
 
+/// Use the same device, queue and command checks as the title, without mapping a title.
+#[cfg(windows)]
+pub fn check_windows_backend() -> Result<(), String> {
+    d3d12x::ready()
+}
+
 pub fn title_memory_off_limits() -> Option<String> {
     d3d12x::lost().map(|why| format!("our device was lost or the run was stopped ({:#010x})", why as u32))
 }

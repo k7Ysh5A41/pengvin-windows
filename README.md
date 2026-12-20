@@ -11,6 +11,10 @@
   The penguin supremacy
 </p>
 
+## Windows 10 x64 启动测试
+
+本分支加入了原生 Windows 启动入口、系统 Vulkan 选卡和进程、内存、显示自检。使用方法见 [Windows 10 启动说明](WINDOWS-10.md)。测试版以启动为目标，尚未确认 RX 6950 XT 的游戏实机表现。
+
 ## Note — Windows / Intel / NVIDIA Native Port
 
 This fork (`pengvin-windows`) ports PengVIn natively to **Windows x86-64 + Intel CPU + NVIDIA GPU** without POSIX/Wine translation layers:

@@ -714,6 +714,8 @@ fn kernel_release() -> Option<String> {
 
 fn title_gpu<'a>(cards: &'a [Gpu], driver: &Driver) -> Option<&'a Gpu> {
     let vendor = match driver.family {
+        #[cfg(windows)]
+        Family::Windows => return cards.iter().max_by_key(|gpu| (gpu.boot, gpu.memory)),
         Family::Nvidia => NVIDIA,
         Family::Radv => AMD,
     };

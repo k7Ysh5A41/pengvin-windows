@@ -1,6 +1,6 @@
 #version 460
 // The RT local shadow composite, part 2 of 2 (port of rt_local_shadow_resolve.comp of Hufflez's Linux build).
-// Edit, then run tools/rt-shadow-shaders.sh; resolve.spv is what the crate embeds.
+// Cargo generates the embedded SPIR-V from this file in OUT_DIR.
 //
 // One 8x8 group per work item of scan.comp, walked grid-stride over a fixed dispatch (Hufflez's dispatches
 // indirectly on the count, which can pass the group count limit): the primary texel unpacked from

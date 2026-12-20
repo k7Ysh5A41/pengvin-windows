@@ -495,13 +495,27 @@ pub(crate) unsafe extern "win64" fn strncmp(a: *const c_char, b: *const c_char, 
 }
 
 pub(crate) unsafe extern "win64" fn _stricmp(a: *const c_char, b: *const c_char) -> c_int {
+    #[cfg(target_env = "msvc")]
+    unsafe extern "C" {
+        #[link_name = "_stricmp"]
+        fn compare(a: *const c_char, b: *const c_char) -> c_int;
+    }
+    #[cfg(not(target_env = "msvc"))]
+    use libc::strcasecmp as compare;
     // SAFETY: caller's contract.
-    unsafe { libc::strcasecmp(a, b) }
+    unsafe { compare(a, b) }
 }
 
 pub(crate) unsafe extern "win64" fn _strnicmp(a: *const c_char, b: *const c_char, n: usize) -> c_int {
+    #[cfg(target_env = "msvc")]
+    unsafe extern "C" {
+        #[link_name = "_strnicmp"]
+        fn compare(a: *const c_char, b: *const c_char, n: usize) -> c_int;
+    }
+    #[cfg(not(target_env = "msvc"))]
+    use libc::strncasecmp as compare;
     // SAFETY: caller's contract.
-    unsafe { libc::strncasecmp(a, b, n) }
+    unsafe { compare(a, b, n) }
 }
 
 pub(crate) unsafe extern "win64" fn strcpy_s(

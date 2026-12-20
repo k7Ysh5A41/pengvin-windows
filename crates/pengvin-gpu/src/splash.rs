@@ -511,6 +511,35 @@ pub(crate) fn rasterise(svg: &[u8], height: u32) -> Result<(u32, u32, Vec<u8>), 
     Ok((width, height, pixmap.take()))
 }
 
+/// Exercise the same image upload and SDR presentation path as the splash.
+#[cfg(windows)]
+pub fn check_windows_present(ctx: &'static VkContext, window: pengvin_win32::window::NativeWindow) -> Result<(), VkError> {
+    use crate::vk::{SwapchainPresenter, compose::Output};
+    let mut pixels = Vec::with_capacity(96 * 54 * 4);
+    for _ in 0..54 {
+        for color in [[218, 54, 58, 255], [42, 190, 116, 255], [48, 113, 230, 255]] {
+            for _ in 0..32 {
+                pixels.extend_from_slice(&color);
+            }
+        }
+    }
+    // Drop the presenter first so its queue is idle before freeing the image.
+    let image = upload(ctx, 96, 54, &pixels)?;
+    let mut presenter = SwapchainPresenter::new(ctx, window, 640, 360, Output::Sdr)?;
+    let planes = [Plane { image: &image, space: Space::Srgb, source: None, placement: None, key: None }];
+    let mut shown = 0;
+    for frame in 0..6 {
+        if presenter.present(&planes, frame)? {
+            shown += 1;
+        }
+    }
+    if shown == 0 {
+        return Err(VkError::Unsupported("no frame was presented to the Windows swapchain".into()));
+    }
+    std::thread::sleep(Duration::from_millis(900));
+    Ok(())
+}
+
 fn upload(
     ctx: &'static VkContext,
     width: u32,

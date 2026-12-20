@@ -488,6 +488,8 @@ unsafe extern "system" {
     pub fn ResumeThread(hThread: HANDLE) -> DWORD;
     pub fn GetThreadContext(hThread: HANDLE, lpContext: *mut CONTEXT) -> BOOL;
     pub fn SetThreadContext(hThread: HANDLE, lpContext: *const CONTEXT) -> BOOL;
+    // CaptureStackBackTrace is a Windows SDK macro, not the import library symbol.
+    #[link_name = "RtlCaptureStackBackTrace"]
     pub fn CaptureStackBackTrace(
         FramesToSkip: ULONG,
         FramesToCapture: ULONG,

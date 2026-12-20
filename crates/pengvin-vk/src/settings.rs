@@ -76,13 +76,22 @@ pub struct Card {
 
 impl Card {
     pub fn for_defaults(wanted: Option<Card>) -> Option<&'static pengvin_core::gpu::Gpu> {
-        use pengvin_core::gpu::{Gpu, gpus};
+        use pengvin_core::gpu::Gpu;
+        #[cfg(not(windows))]
+        use pengvin_core::gpu::gpus;
+        #[cfg(windows)]
+        use crate::vk::context::windows_gpus as gpus;
         static CARDS: std::sync::OnceLock<Vec<Gpu>> = std::sync::OnceLock::new();
         let cards = CARDS.get_or_init(gpus);
         if let Some(card) = wanted {
             return cards.iter()
                 .filter(|gpu| gpu.vendor == card.vendor && gpu.device_id() == Some(card.device))
                 .min_by_key(|gpu| gpu.memory);
+        }
+        // Windows enumerates in renderer preference order. A Ryzen iGPU
+        // alongside an RX 6000 must not suppress the discrete RDNA2 defaults.
+        if cfg!(windows) {
+            return cards.first();
         }
         if cards.iter().any(|gpu| gpu.vendor != 0x1002) {
             return None;

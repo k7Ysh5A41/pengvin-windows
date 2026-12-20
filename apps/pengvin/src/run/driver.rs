@@ -11,7 +11,11 @@ const NVIDIA_VERSION: &str = "/proc/driver/nvidia/version";
 const NVIDIA_ICD: &str = "/usr/share/vulkan/icd.d/nvidia_icd.json";
 const VM_UPDATE_MODE: &str = "/sys/module/amdgpu/parameters/vm_update_mode";
 
-pub use pengvin_core::gpu::{Gpu, gpus};
+pub use pengvin_core::gpu::Gpu;
+#[cfg(not(windows))]
+pub use pengvin_core::gpu::gpus;
+#[cfg(windows)]
+pub use pengvin_gpu::vk::context::windows_gpus as gpus;
 pub(crate) fn discrete_rdna2(gpu: &Gpu) -> bool {
     gpu.vendor == AMD && gpu.device_id().is_some_and(MenuFacts::discrete_rdna2)
 }
@@ -77,6 +81,19 @@ impl Driver {
         }
     }
 
+    #[cfg(windows)]
+    pub fn preferred(settings: &Settings, _gpus: &[Gpu]) -> Self {
+        // A manifest is the only explicit opt-in to overriding the system loader.
+        // Inherited RADV profiles must never select a Linux ICD on Windows.
+        let icd = match &settings.driver.vulkan {
+            Vulkan::Manifest { icd, .. } => Some(icd.to_path_buf()),
+            _ => None,
+        };
+        let reason = if icd.is_some() { "Windows Vulkan manifest" } else { "Windows system Vulkan loader" };
+        Self { family: Family::Windows, icd, reason: reason.into() }
+    }
+
+    #[cfg(not(windows))]
     pub fn preferred(settings: &Settings, gpus: &[Gpu]) -> Self {
         let named = |family, icd, reason: &str| Self {
             family,
@@ -135,6 +152,8 @@ impl Driver {
             set("VK_DRIVER_FILES", icd.to_string_lossy().into_owned());
         }
         match self.family {
+            #[cfg(windows)]
+            Family::Windows => {}
             Family::Radv => {
                 set("MESA_SHADER_CACHE_DIR", settings.paths.mesa_cache().to_string_lossy().into_owned());
                 set("MESA_SHADER_CACHE_MAX_SIZE", "32G".to_owned());
@@ -156,6 +175,8 @@ impl Driver {
 
     pub fn cache(&self, settings: &Settings) -> PathBuf {
         match self.family {
+            #[cfg(windows)]
+            Family::Windows => settings.paths.cache.join("windows-vulkan"),
             Family::Radv => settings.paths.mesa_cache(),
             Family::Nvidia => settings.paths.nvidia_cache(),
         }

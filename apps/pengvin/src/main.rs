@@ -39,6 +39,8 @@ mod title;
 mod upscaler_replay;
 mod tree_lod;
 mod vignette;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(unix)]
 use std::os::fd::RawFd;
@@ -54,7 +56,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "pengvin",
     version,
-    about = "Run an Xbox Series title natively on Linux"
+    about = "Run an Xbox Series title natively"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -63,6 +65,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Check Windows handoff, title memory and the Vulkan backend without loading a game.
+    #[cfg(windows)]
+    WinCheck {
+        /// Skip the graphics driver and device checks.
+        #[arg(long)]
+        cpu_only: bool,
+    },
+    #[cfg(windows)]
+    #[command(hide = true)]
+    WinCheckChild {
+        #[arg(long)]
+        handoff_fd: RawFd,
+        #[arg(long)]
+        channel_fd: RawFd,
+    },
     /// Run the title: shaders first, then the title, with its log and run record kept.
     #[command(after_help = "\
 Settings come from ~/.config/PengVIn/config.toml, then its [profile.NAME], then the flags.
@@ -224,6 +241,10 @@ fn isolates_its_network() -> bool {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    if let Some(status) = windows::desktop_launch() {
+        return status;
+    }
     let helper = std::env::args_os().nth(1);
     if helper.as_ref().is_some_and(|command| command == pengvin_win32::steam_overlay::HELPER) {
         pengvin_win32::steam_overlay::serve();
@@ -312,6 +333,16 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         Command::Measure { request } => return benchmark::cli::measure(request),
+        #[cfg(windows)]
+        Command::WinCheck { cpu_only } => {
+            windows::check(cpu_only)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        #[cfg(windows)]
+        Command::WinCheckChild { handoff_fd, channel_fd } => {
+            windows::child(handoff_fd, channel_fd)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Command::Run(args) => return Ok(run::run(args)),
         Command::FgReplay(args) => {
             fg_replay::run(args)?;

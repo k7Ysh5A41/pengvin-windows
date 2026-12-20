@@ -482,13 +482,16 @@ pub fn link(target: &Path, name: &str) {
     let Some(dir) = target.parent() else {
         return;
     };
-    let link = dir.join(name);
-    let _ = std::fs::remove_file(&link);
+    #[cfg(unix)]
     if let Some(file) = target.file_name() {
-        #[cfg(unix)]
+        let link = dir.join(name);
+        let _ = std::fs::remove_file(&link);
         let _ = std::os::unix::fs::symlink(file, link);
-        #[cfg(windows)]
-        let _ = std::os::windows::fs::symlink_file(file, link);
+    }
+    #[cfg(windows)]
+    if let Some(file) = target.file_name() {
+        // No symlink privilege is needed. Never remove an existing regular file at "name".
+        let _ = std::fs::write(dir.join(format!("{name}.txt")), file.to_string_lossy().as_bytes());
     }
 }
 

@@ -84,6 +84,8 @@ fn shader_inputs(root: &Path) -> blake3::Hash {
         "crates/pengvin-shader/Cargo.toml",
         "crates/pengvin-formats/src",
         "crates/pengvin-formats/Cargo.toml",
+        "crates/pengvin-gpu/src/rt_shadow_composite/scan.comp",
+        "crates/pengvin-gpu/src/rt_shadow_composite/resolve.comp",
         "crates/pengvin-gpu/src/d3d12x",
         "crates/pengvin-vk/src/d3d12x",
         "crates/pengvin-vk/src/vk",
@@ -122,6 +124,19 @@ fn shader_inputs(root: &Path) -> blake3::Hash {
 }
 
 fn main() {
+    // Keep the host image's preferred base clear of the low 128 GiB guest
+    // address window and leave dynamic base relocation enabled.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64")
+    {
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            println!("cargo:rustc-link-arg-bin=pengvin=/BASE:0x40000000000");
+            println!("cargo:rustc-link-arg-bin=pengvin=/STACK:16777216");
+        } else {
+            println!("cargo:rustc-link-arg-bin=pengvin=-Wl,--image-base,0x40000000000");
+            println!("cargo:rustc-link-arg-bin=pengvin=-Wl,--stack,16777216");
+        }
+    }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let snapshot = root.join(".snapshot");
     let (hash, commit, branch, count, commit_date, dirty) =

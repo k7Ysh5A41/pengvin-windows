@@ -781,15 +781,15 @@ pub fn host_to_win_path(path: &Path) -> String {
 struct StdHandle(RawFd);
 
 static STD_IN_HANDLE: LazyLock<usize> = LazyLock::new(|| {
-    crate::sync::register_external_handle(Arc::new(StdHandle(libc::STDIN_FILENO)))
+    crate::sync::register_external_handle(Arc::new(StdHandle(0)))
         .unwrap_or(INVALID_HANDLE_VALUE) as usize
 });
 static STD_OUT_HANDLE: LazyLock<usize> = LazyLock::new(|| {
-    crate::sync::register_external_handle(Arc::new(StdHandle(libc::STDOUT_FILENO)))
+    crate::sync::register_external_handle(Arc::new(StdHandle(1)))
         .unwrap_or(INVALID_HANDLE_VALUE) as usize
 });
 static STD_ERR_HANDLE: LazyLock<usize> = LazyLock::new(|| {
-    crate::sync::register_external_handle(Arc::new(StdHandle(libc::STDERR_FILENO)))
+    crate::sync::register_external_handle(Arc::new(StdHandle(2)))
         .unwrap_or(INVALID_HANDLE_VALUE) as usize
 });
 

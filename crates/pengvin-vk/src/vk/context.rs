@@ -3088,6 +3088,26 @@ pub struct Adapter {
 /// shortcut: two cards of one model share `vendor:device`, so only the first of them can be picked; add the PCI
 /// bus address (VK_EXT_pci_bus_info) when someone has two.
 pub fn adapters() -> Vec<Adapter> {
+    adapter_versions().into_iter().map(|(adapter, _)| adapter).collect()
+}
+
+// Use the same ranking as device creation. Keep the driver version in the
+// cache identity, even though Windows does not expose a Linux PCI revision.
+#[cfg(windows)]
+pub fn windows_gpus() -> Vec<pengvin_core::gpu::Gpu> {
+    adapter_versions().into_iter().enumerate().map(|(i, (a, driver))| {
+        pengvin_core::gpu::Gpu {
+            sysfs: Default::default(),
+            vendor: a.vendor,
+            device: format!("0x{:04x}", a.device),
+            revision: format!("vk-{driver:08x}"),
+            boot: i == 0,
+            memory: a.local_vram_mib.saturating_mul(1 << 20),
+        }
+    }).collect()
+}
+
+fn adapter_versions() -> Vec<(Adapter, u32)> {
     let Ok(lib) = VulkanLibrary::load() else { return Vec::new() };
     let Some(create_instance) = (unsafe { lib.load_instance_fn::<PFN_vkCreateInstance>(0, c"vkCreateInstance") }) else {
         return Vec::new();
@@ -3121,27 +3141,27 @@ pub fn adapters() -> Vec<Adapter> {
     let mut devices = vec![0usize; count as usize];
     unsafe { (inst.enumerate_physical_devices)(instance, &mut count, devices.as_mut_ptr()) };
     devices.truncate(count as usize);
-    let mut found: Vec<Adapter> = Vec::new();
+    let mut found: Vec<(Adapter, u32)> = Vec::new();
     for phys in devices {
         let mut p: VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
         unsafe { (inst.get_physical_device_properties)(phys, &mut p) };
         let mut mem: VkPhysicalDeviceMemoryProperties = unsafe { std::mem::zeroed() };
         unsafe { (inst.get_physical_device_memory_properties)(phys, &mut mem) };
         let kind_ok = matches!(p.deviceType, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU | VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
-        if p.apiVersion < VK_API_VERSION_1_3 || !kind_ok || found.iter().any(|a| (a.vendor, a.device) == (p.vendorID, p.deviceID)) {
+        if p.apiVersion < VK_API_VERSION_1_3 || !kind_ok || found.iter().any(|(a, _)| (a.vendor, a.device) == (p.vendorID, p.deviceID)) {
             continue;
         }
-        found.push(Adapter {
+        found.push((Adapter {
             vendor: p.vendorID,
             device: p.deviceID,
             name: c_bytes_to_string(&p.deviceName),
             integrated: p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
             local_vram_mib: super::host::Host::local_vram_mib(&mem),
             preference: super::host::Host::preference(&p, &mem),
-        });
+        }, p.driverVersion));
     }
     unsafe { (inst.destroy_instance)(instance, std::ptr::null()) };
-    found.sort_by(|a, b| b.preference.cmp(&a.preference));
+    found.sort_by(|(a, _), (b, _)| b.preference.cmp(&a.preference));
     found
 }
 

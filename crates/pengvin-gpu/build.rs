@@ -216,6 +216,13 @@ macro_rules! shaders {
     })*) => {
         fn main() {
             println!("cargo:rerun-if-changed=build.rs");
+            // The repository excludes generated .spv files. Use the same compiler
+            // and OUT_DIR as the other embedded kernels on every host.
+            for name in ["scan", "resolve"] {
+                let path = format!("src/rt_shadow_composite/{name}.comp");
+                println!("cargo:rerun-if-changed={path}");
+                compile(&format!("rt_shadow_{name}"), &path, &["-Os"], &[]);
+            }
             println!("cargo:rerun-if-changed=src/external/e5b9.comp");
             compile("e5b9", "src/external/e5b9.comp", &[], &[]);
             println!("cargo:rerun-if-changed=src/d3d12x/radiance.comp");

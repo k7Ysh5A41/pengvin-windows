@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
@@ -276,30 +277,35 @@ fn available_mib() -> u64 {
 /// `mods`: the title loads a mod from `title.mods`.
 fn env(settings: &Settings, driver: &Driver, title: bool, mods: bool) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
-    let mut set = |key: &str, value: &str| {
-        env.insert(key.to_owned(), value.to_owned());
-    };
-    set("SDL_JOYSTICK_DISABLE_UDEV", "1");
-    set("DISABLE_LSFGVK", "1");
-    let tunables = if !title {
-        STEP_TUNABLES
-    } else if mods {
-        TITLE_MODS_TUNABLES
-    } else {
-        TITLE_TUNABLES
-    };
-    set("GLIBC_TUNABLES", tunables);
-    set("PULSE_PROP_OVERRIDE", "application.name=PengVIn");
-    if title && settings.display.hud {
-        set("MANGOHUD", "1");
-        if let Some(config) = &settings.display.hud_config {
-            set("MANGOHUD_CONFIGFILE", &config.to_string_lossy());
+    #[cfg(not(windows))]
+    {
+        let mut set = |key: &str, value: &str| {
+            env.insert(key.to_owned(), value.to_owned());
+        };
+        set("SDL_JOYSTICK_DISABLE_UDEV", "1");
+        set("DISABLE_LSFGVK", "1");
+        let tunables = if !title {
+            STEP_TUNABLES
+        } else if mods {
+            TITLE_MODS_TUNABLES
+        } else {
+            TITLE_TUNABLES
+        };
+        set("GLIBC_TUNABLES", tunables);
+        set("PULSE_PROP_OVERRIDE", "application.name=PengVIn");
+        if title && settings.display.hud {
+            set("MANGOHUD", "1");
+            if let Some(config) = &settings.display.hud_config {
+                set("MANGOHUD_CONFIGFILE", &config.to_string_lossy());
+            }
+        } else {
+            set("MANGOHUD", "0");
+            set("DISABLE_MANGOHUD", "1");
         }
-    } else {
-        set("MANGOHUD", "0");
-        set("DISABLE_MANGOHUD", "1");
+        env.extend(dlssg_env(settings, std::env::var_os("VK_ADD_LAYER_PATH")));
     }
-    env.extend(dlssg_env(settings, std::env::var_os("VK_ADD_LAYER_PATH")));
+    #[cfg(windows)]
+    let _ = (title, mods);
     env.extend(driver.env(settings));
     env.extend(
         settings
@@ -363,6 +369,10 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
         field(format!("{} {}", metadata.len(), modified.as_nanos()).as_bytes());
     }
     field(driver.identity(gpus).at("the Vulkan driver's library")?.as_bytes());
+    #[cfg(windows)]
+    if let Some(card) = settings.driver.gpu {
+        field(format!("selected:{:04x}:{:04x}", card.vendor, card.device).as_bytes());
+    }
     for gpu in gpus {
         field(format!("{:#x} {} {}", gpu.vendor, gpu.device, gpu.revision).as_bytes());
     }
@@ -426,15 +436,18 @@ impl Plan {
         {
             notes.push(Note::Mesa(note));
         }
+        // The installer builds Linux .so files and Mesa. Never invoke it on Windows.
+        #[cfg(not(windows))]
         for step in crate::setup::pending(settings) {
             notes.push(Note::Graphics(step, format!("{} will be installed before launch", step.title())));
         }
+        #[cfg(not(windows))]
         if settings.display.hud && !super::driver::mangohud_layer() {
             notes.push(Note::Hud);
         }
         let user_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|addr| !addr.is_empty())
             || std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| Path::new(&dir).join("bus").exists());
-        if !user_bus || !on_path("systemd-run") {
+        if cfg!(unix) && (!user_bus || !on_path("systemd-run")) {
             notes.push(Note::Memory);
         }
         if let Some(bus) = bus
@@ -453,13 +466,30 @@ impl Plan {
     pub fn new(resolved: &Resolved) -> Result<Self, Vec<Failure>> {
         let gpus = super::driver::gpus();
         let driver = Driver::choose(&resolved.settings, &gpus);
+        #[cfg(windows)]
+        let bus = None;
+        #[cfg(not(windows))]
         let bus = Bus::of(&gpus);
+        #[cfg(windows)]
+        if driver.icd.is_none() && !resolved.settings.driver.overrides_icd() {
+            let wanted = resolved.settings.driver.gpu;
+            let chosen = gpus.iter().find(|gpu| wanted.is_none_or(|card|
+                gpu.vendor == card.vendor && gpu.device_id() == Some(card.device)));
+            let Some(gpu) = chosen else {
+                let why = match wanted {
+                    Some(card) => format!("Vulkan 1.3 adapter {:04x}:{:04x} is not available.", card.vendor, card.device),
+                    None => "No Vulkan 1.3 graphics adapter found. Check the Windows graphics driver and vulkan-1.dll.".into(),
+                };
+                return Err(vec![Failure::Driver(why)]);
+            };
+            eprintln!("Windows Vulkan {:04x}:{}  {} MiB  {}", gpu.vendor, gpu.device, gpu.memory >> 20, gpu.revision);
+        }
         let (game, notes) = Self::inspect(&resolved.settings, &resolved.file, &driver, bus.as_ref())?;
         let settings = resolved.settings.clone();
         let decided = Decided::at_launch(&Launch { settings: &settings, driver: &driver, gpus: &gpus });
         let exe = std::env::current_exe().at("this program's own file").map_err(|failure| vec![failure])?;
         let stamp = stamp(&game, &driver, &gpus, &settings, &decided).map_err(|failure| vec![failure])?;
-        let scope = !notes.iter().any(|note| matches!(note, Note::Memory));
+        let scope = cfg!(unix) && !notes.iter().any(|note| matches!(note, Note::Memory));
         let available = available_mib();
         let memory_max_mib = budget(available, settings.run.keep_free.mib());
         let compile_memory_max_mib = budget(available, settings.run.compile_keep_free.mib());

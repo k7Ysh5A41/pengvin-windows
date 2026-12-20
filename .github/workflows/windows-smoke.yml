@@ -1,0 +1,43 @@
+name: Windows host smoke test
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/windows-smoke.yml', 'apps/pengvin/src/windows.rs']
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install GNU toolchain and shader compiler
+        shell: pwsh
+        run: |
+          rustup target add x86_64-pc-windows-gnu
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-glslang"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $bin = 'C:\msys64\mingw64\bin'
+          if (!(Test-Path "$bin\glslangValidator.exe")) {
+            Copy-Item "$bin\glslang.exe" "$bin\glslangValidator.exe"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+      - name: Build command-line runtime
+        run: cargo build --locked --target x86_64-pc-windows-gnu --no-default-features -p pengvin
+      - name: Test Windows startup, handoff and guest address allocation
+        shell: pwsh
+        run: |
+          $exe = '.\target\x86_64-pc-windows-gnu\debug\pengvin.exe'
+          & $exe --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $exe win-check --cpu-only
+          exit $LASTEXITCODE

@@ -567,16 +567,22 @@ fn alloc_placeholder(place: Place, len: usize, align: usize) -> Result<usize, Re
     let (lowest, highest, exact) = match place {
         Place::Anywhere => (SPACE.start, SPACE.end - 1, None),
         Place::At(addr) => {
-            if addr % ALLOC_GRANULARITY != 0 {
+            if addr == 0 || addr % ALLOC_GRANULARITY != 0 {
                 return Err(Refused::Asked);
             }
             (addr, addr.saturating_add(len).saturating_sub(1), Some(addr))
         }
-        Place::Within { lowest, highest } => (
-            lowest.max(ALLOC_GRANULARITY),
-            highest.saturating_sub(1),
-            None,
-        ),
+        Place::Within { lowest, highest } => {
+            // Near-image allocations can start at any byte. VirtualAlloc2 takes
+            // a granularity-aligned interval with an inclusive upper bound.
+            let low = lowest.max(ALLOC_GRANULARITY).checked_next_multiple_of(align)
+                .ok_or(Refused::NoRoom)?;
+            let end = highest & !(ALLOC_GRANULARITY - 1);
+            if end.saturating_sub(low) < len {
+                return Err(Refused::NoRoom);
+            }
+            (low, end - 1, None)
+        }
     };
     if let Some(va2) = winapi::virtual_alloc2() {
         if let Some(addr) = exact {
@@ -592,7 +598,7 @@ fn alloc_placeholder(place: Place, len: usize, align: usize) -> Result<usize, Re
                     0,
                 )
             };
-            return if p as usize == addr {
+            return if !p.is_null() && p as usize == addr {
                 Ok(addr)
             } else {
                 Err(Refused::Taken)
@@ -630,9 +636,12 @@ fn alloc_placeholder(place: Place, len: usize, align: usize) -> Result<usize, Re
     let p = unsafe { winapi::VirtualAlloc(hint, len, winapi::MEM_RESERVE, winapi::PAGE_NOACCESS) };
     if p.is_null() {
         Err(Refused::NoRoom)
-    } else if exact.is_some() && p as usize != exact.unwrap() {
+    } else if (p as usize) < lowest
+        || (p as usize).saturating_add(len - 1) > highest
+        || (exact.is_none() && (p as usize) % align != 0)
+    {
         unsafe { winapi::VirtualFree(p, 0, winapi::MEM_RELEASE) };
-        Err(Refused::Taken)
+        Err(if exact.is_some() { Refused::Taken } else { Refused::NoRoom })
     } else {
         Ok(p as usize)
     }

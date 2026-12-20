@@ -1,0 +1,183 @@
+//! Explorer entry point and a smoke test for the Windows host.
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::windows::io::FromRawHandle;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
+
+use anyhow::{Context, Result, anyhow, ensure};
+
+use crate::run::{channel, plan::GAME_EXE, spec::Spec};
+
+const MESSAGE: &str = "PengVIn Windows / 进程通信";
+const ACK: &[u8] = b"PV-OK";
+
+pub fn child(handoff_fd: u64, channel_fd: u64) -> Result<()> {
+    ensure!(handoff_fd != channel_fd && handoff_fd != 0 && channel_fd != 0, "invalid handoff");
+    let message = channel::handoff::<String>(handoff_fd).map_err(anyhow::Error::msg)?;
+    ensure!(message == MESSAGE, "handoff contents did not match");
+    // SAFETY: Spec transfers ownership of the child's inherited pipe handle.
+    let mut writer = unsafe { File::from_raw_handle(channel_fd as usize as *mut _) };
+    writer.write_all(ACK)?;
+    Ok(())
+}
+
+fn round_trip() -> Result<()> {
+    let mut prepared = Spec {
+        unit: None,
+        exe: std::env::current_exe()?,
+        command: "win-check-child",
+        env: Default::default(),
+        handoff: MESSAGE,
+        channel: true,
+        inherit: vec![],
+        tail: vec![],
+    }.prepare().map_err(|error| anyhow!("{error}"))?;
+    let mut child = prepared.command.spawn()?;
+    let (mut reader, writer) = prepared.channel.take().context("missing return pipe")?;
+    drop(writer);
+    drop(prepared);
+    // The reply is five bytes, so waiting before reading cannot fill the pipe.
+    let status = child.wait()?;
+    ensure!(status.success(), "handoff child exited with {status}");
+    let mut received = [0; ACK.len()];
+    reader.read_exact(&mut received)?;
+    ensure!(received == ACK, "return pipe contents did not match");
+    Ok(())
+}
+
+fn memory() -> Result<()> {
+    use pengvin_linux::mem::{self, Access, Owner, Place};
+    const SIZE: usize = 64 << 10;
+    let base = mem::reserve(Place::Anywhere, SIZE, SIZE, Owner::Ours)
+        .map_err(|e| anyhow!("reserve: {e}"))?;
+    let test = (|| -> Result<()> {
+        ensure!(mem::SPACE.contains(&base) && base % SIZE == 0, "invalid reservation {base:#x}");
+        mem::commit(base, SIZE, Access::ReadWrite).map_err(|e| anyhow!("commit: {e}"))?;
+        // SAFETY: the check process owns this private, committed, writable reservation.
+        unsafe {
+            let p = base as *mut u8;
+            p.write_volatile(0x51);
+            p.add(SIZE - 1).write_volatile(0xa3);
+            ensure!(p.read_volatile() == 0x51 && p.add(SIZE - 1).read_volatile() == 0xa3,
+                    "readback failed");
+        }
+        mem::decommit(base, SIZE).map_err(|e| anyhow!("decommit: {e}"))?;
+        Ok(())
+    })();
+    let released = mem::release(base);
+    test?;
+    released.map_err(|e| anyhow!("release: {e}"))?;
+    Ok(())
+}
+
+pub fn check(cpu_only: bool) -> Result<()> {
+    eprintln!("[1/5] Windows child process / inherited handles");
+    round_trip().context("process handoff")?;
+    eprintln!("[2/5] Windows title address range / 64 KiB");
+    memory().context("title memory")?;
+    if cpu_only {
+        eprintln!("OK (graphics skipped)");
+        return Ok(());
+    }
+    eprintln!("[3/5] Windows Vulkan device");
+    let adapters = pengvin_gpu::vk::context::adapters();
+    ensure!(!adapters.is_empty(), "no Vulkan 1.3 adapter found");
+    for card in adapters {
+        eprintln!("  {:04x}:{:04x}  {}  {} MiB", card.vendor, card.device, card.name, card.local_vram_mib);
+    }
+    pengvin_win32::settings::install(pengvin_win32::settings::Settings {
+        fixed_output: Some((640, 360)),
+        ..Default::default()
+    });
+    let ctx = pengvin_gpu::vk::VkContext::global().context("Vulkan device creation")?;
+    eprintln!("  Selected {}", ctx.device_name);
+    eprintln!("[4/5] Win32 surface / SDR swapchain / RGB test frame");
+    let window = pengvin_win32::window::title_window().context("creating a Win32 window")?;
+    pengvin_gpu::splash::check_windows_present(ctx, window).context("Windows presentation")?;
+    eprintln!("[5/5] D3D12X backend");
+    pengvin_gpu::check_windows_backend().map_err(anyhow::Error::msg).context("graphics initialization")?;
+    eprintln!("OK (no title loaded)");
+    Ok(())
+}
+
+// A file dropped on the executable is an absolute path. Keep all CLI
+// subcommands unchanged, including those invoked by the title supervisor.
+pub fn desktop_launch() -> Option<ExitCode> {
+    let mut args = std::env::args_os().skip(1);
+    let game = args.next().map(PathBuf::from);
+    if args.next().is_some() || game.as_ref().is_some_and(|p| !p.is_absolute()) {
+        return None;
+    }
+    let code = match launch(game) {
+        Ok(status) if status.success() => return Some(ExitCode::SUCCESS),
+        Ok(status) => {
+            eprintln!("PengVIn 退出，{status}");
+            ExitCode::from(status.code().and_then(|n| u8::try_from(n).ok()).unwrap_or(1))
+        }
+        Err(error) => {
+            eprintln!("启动失败，{error:#}");
+            ExitCode::FAILURE
+        }
+    };
+    eprintln!("按回车键关闭窗口。");
+    let _ = io::stdin().read_line(&mut String::new());
+    Some(code)
+}
+
+fn game_folder(exe: &Path, arg: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(path) = arg {
+        if path.is_dir() {
+            return Ok(path);
+        }
+        ensure!(path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(GAME_EXE)) && path.is_file(),
+                "请拖入 {GAME_EXE} 或它所在的文件夹");
+        return Ok(path.parent().context("游戏路径无效")?.to_owned());
+    }
+    for dir in exe.ancestors().skip(1).take(2).chain([Path::new(r"C:\PA")]) {
+        if dir.join(GAME_EXE).is_file() {
+            return Ok(dir.to_owned());
+        }
+    }
+    Err(anyhow!("未找到 {GAME_EXE}。请把它拖到 pengvin.exe 上。"))
+}
+
+fn launch(game: Option<PathBuf>) -> Result<ExitStatus> {
+    let exe = std::env::current_exe()?;
+    let dir = game_folder(&exe, game)?;
+    let logs = pengvin_core::paths::state_home().join("launch");
+    std::fs::create_dir_all(&logs).with_context(|| logs.display().to_string())?;
+    let log = logs.join(format!("{}-{}.log", crate::run::clock::compact(crate::run::clock::now()), std::process::id()));
+    let mut output = File::create_new(&log)?;
+    eprintln!("游戏目录  {}\n启动日志  {}", dir.display(), log.display());
+    writeln!(output, "PengVIn Windows  {}  --precompile off", dir.display())?;
+    let mut process = Command::new(exe)
+        .args(["run", "--profile", "default", "--precompile", "off", "--game"])
+        .arg(dir)
+        .stderr(Stdio::from(output.try_clone()?))
+        .stdout(Stdio::from(output.try_clone()?))
+        .spawn().context("创建游戏管理进程")?;
+    // The file stays useful even if the child crashes. Read bounded chunks to
+    // avoid buffering the entire session and keep showing progress in Explorer.
+    let mut reader = File::open(&log)?;
+    let mut console = io::stdout().lock();
+    let mut buf = [0; 8192];
+    let status = loop {
+        let done = process.try_wait()?;
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let _ = console.write_all(&buf[..n]);
+        }
+        let _ = console.flush();
+        if let Some(status) = done {
+            break status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    };
+    writeln!(output, "PengVIn Windows  {status}")?;
+    eprintln!("启动日志  {}", log.display());
+    Ok(status)
+}

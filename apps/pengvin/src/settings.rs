@@ -745,6 +745,8 @@ pengvin_core::choices!(open Vulkan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Family {
+    #[cfg(windows)]
+    Windows,
     Radv,
     Nvidia,
 }
