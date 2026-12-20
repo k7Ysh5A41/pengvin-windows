@@ -26,8 +26,23 @@ pub fn install(_log_path: Option<&Path>) -> Result<(), String> {
 // could block on a loader lock already held by the interrupted thread.
 static MODULES: std::sync::OnceLock<Vec<(usize, String)>> = std::sync::OnceLock::new();
 
+// The native CRT can abort without going through a title exit API or VEH.
+// Return to the CRT after recording the stack so it still terminates as usual.
+extern "C" fn note_abort(_signal: libc::c_int) {
+    note_exit("SIGABRT", None);
+}
+
 pub fn snapshot_modules() {
     MODULES.get_or_init(|| {
+        // SAFETY: this static callback uses the CRT signal ABI. Preserve any
+        // existing handler or explicit ignore disposition.
+        unsafe {
+            let previous = libc::signal(libc::SIGABRT, note_abort as *const () as libc::sighandler_t);
+            if previous != libc::SIG_DFL && previous != libc::SIG_ERR as libc::sighandler_t {
+                libc::signal(libc::SIGABRT, previous);
+            }
+        }
+
         let mut handles = vec![std::ptr::null_mut(); 256];
         loop {
             let mut needed = 0;

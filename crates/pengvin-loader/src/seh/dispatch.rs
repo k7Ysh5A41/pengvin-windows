@@ -371,6 +371,7 @@ pub(crate) fn frames_from(context: &mut Context) -> impl Iterator<Item = u64> + 
     })
 }
 
+#[cfg(not(windows))]
 #[inline(never)]
 fn first_title_context() -> Option<Context> {
     use std::ffi::c_int;
@@ -408,15 +409,34 @@ fn first_title_context() -> Option<Context> {
     first
 }
 
-/// Only `rsp` and the registers our frames keep (`rbx`, `rbp`, `r12`-`r15`) are carried over; a frame found by `rsi` or `rdi` ends the walk early or wrong.
+/// Report the first contiguous run of title callers, innermost first.
+/// On Unix only `rsp` and the registers our frames keep (`rbx`, `rbp`, `r12`-`r15`) carry over.
 #[inline(never)]
 pub fn title_callers(max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+
+    // Windows already knows the mapped images' .pdata. MinGW's SEH
+    // _Unwind_GetGR aborts for the DWARF register indices used on Unix.
+    #[cfg(windows)]
+    let mut frames = [0usize; 62];
+    #[cfg(windows)]
+    let pcs = {
+        let n = pengvin_linux::thread::unwind::capture(0, &mut frames);
+        frames[..n].iter().map(|&pc| pc as u64).skip_while(|&pc| !table::is_title_code(pc))
+    };
+
+    #[cfg(not(windows))]
     let Some(mut context) = first_title_context() else {
         return String::new();
     };
+    #[cfg(not(windows))]
+    let pcs = frames_from(&mut context);
+
     let mut out = String::new();
-    for pc in frames_from(&mut context).take_while(|&pc| table::is_title_code(pc)).take(max) {
-        let Some(found) = table::find(pc) else { break };
+    for pc in pcs.take(max) {
+        let Some(found) = table::find(pc).filter(|t| t.owner == table::Owner::Title) else { break };
         if !out.is_empty() {
             out.push(',');
         }

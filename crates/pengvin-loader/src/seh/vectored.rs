@@ -128,6 +128,40 @@ pub fn check_windows_seh() -> anyhow::Result<()> {
     // SAFETY: space for one return address and its hash.
     let n = unsafe { trace(0, 1, &mut pc, &mut hash) };
     ensure!(n == 1 && pc != 0 && hash == pc as u32, "caller backtrace");
+    #[cfg(windows)]
+    check_title_callers()?;
+    Ok(())
+}
+
+// Exercise the host-to-title transition that an all-host trace cannot reach.
+// Windows already owns this function's unwind data. Mark just its range as
+// title code in our private lookup table for the duration of the check.
+#[cfg(windows)]
+fn check_title_callers() -> anyhow::Result<()> {
+    use super::{RuntimeFunction, dispatch::title_callers, table};
+    use anyhow::{Context, ensure};
+
+    unsafe extern "system" {
+        fn RtlLookupFunctionEntry(pc: u64, base: *mut u64, history: *mut c_void) -> *const RuntimeFunction;
+    }
+
+    #[inline(never)]
+    fn guest(max: usize) -> String {
+        std::hint::black_box(title_callers(max))
+    }
+
+    let mut base = 0;
+    // SAFETY: guest is a live non-leaf function of this executable.
+    let entry = unsafe { RtlLookupFunctionEntry(guest as *const () as u64, &mut base, std::ptr::null_mut()).as_ref() }
+        .context("missing unwind data for the test caller")?;
+    // SAFETY: the executable's .pdata remains mapped throughout the check.
+    ensure!(unsafe { table::add_function_table(entry, 1, base) }, "registering the test caller");
+    let trace = guest(4);
+    let empty = guest(0);
+    ensure!(table::delete_function_table(entry), "removing the test caller");
+    let rva = trace.strip_prefix('+').and_then(|pc| u32::from_str_radix(pc, 16).ok());
+    ensure!(rva.is_some_and(|pc| (entry.begin..entry.end).contains(&pc)), "wrong title caller {trace:?}");
+    ensure!(empty.is_empty() && guest(4).is_empty(), "unexpected title caller");
     Ok(())
 }
 

@@ -102,6 +102,7 @@ fn round_trip() -> Result<()> {
     ensure!(received == ACK, "return pipe contents did not match");
     eprintln!("Windows CREATE_SUSPENDED / nested resume / wait-all OK");
     eprintln!("Windows SEH / thread name / vectored handler / resume / backtrace OK");
+    eprintln!("Windows title callers / native stack walk OK");
     eprintln!("Windows host / title TLS slot zero / two threads OK");
     Ok(())
 }
