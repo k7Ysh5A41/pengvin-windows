@@ -282,6 +282,7 @@ pub enum ArenaMissing {
     SparseQueue,
     AddressSpace { has: u64, needs: u64 },
     BufferSize { has: u64, needs: u64 },
+    Fragmented { width: u64, needed: usize, allocated: usize, longest: usize, spacing: u64 },
     CardMemory,
     Made { call: &'static str, result: VkResult },
 }
@@ -300,6 +301,10 @@ impl std::fmt::Display for ArenaMissing {
             Self::BufferSize { has, needs } => {
                 write!(f, "maxBufferSize is {has:#x} and the title's addresses take {needs:#x}")
             }
+            Self::Fragmented { width, needed, allocated, longest, spacing } => write!(
+                f,
+                "non-contiguous sparse GPU addresses: need {needed} x {width:#x}, longest run {longest} of {allocated} buffers, first unexpected spacing {spacing:#x}"
+            ),
             Self::CardMemory => f.write_str("the device has no device-local memory type a sparse buffer binds"),
             Self::Made { call, result } => write!(f, "{call} failed ({result})"),
         }

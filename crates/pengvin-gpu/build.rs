@@ -227,6 +227,11 @@ macro_rules! shaders {
             compile("e5b9", "src/external/e5b9.comp", &[], &[]);
             println!("cargo:rerun-if-changed=src/d3d12x/radiance.comp");
             compile("radiance", "src/d3d12x/radiance.comp", &[], &[]);
+            if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
+                let source = "src/d3d12x/backend/segment_check.comp";
+                println!("cargo:rerun-if-changed={source}");
+                compile("segment_check", source, &[], &[]);
+            }
             println!("cargo:rerun-if-changed=src/d3d12x/mesh_grid.comp");
             compile("mesh_grid", "src/d3d12x/mesh_grid.comp", &[], &[]);
             println!("cargo:rerun-if-changed=src/d3d12x/screen_look.comp");

@@ -140,20 +140,24 @@ pub fn check(cpu_only: bool) -> Result<()> {
     eprintln!("  Selected {}", ctx.device_name);
     eprintln!("  Address commands = {}, AMD buffer marker = {}",
         ctx.extensions.device_address_commands, ctx.extensions.buffer_marker);
-    match ctx.title_provider() {
-        Ok(p) => if let Some(arena) = p.arena() {
-            let count = arena.segments().handles().len();
-            eprintln!("  Title memory = {} buffers, span = {:#x}, base = {:#x}",
-                count, arena.span(), arena.base());
-            let start = arena.base() + arena.origin();
-            let width = (arena.span() - arena.origin()) / count as u64;
-            for (index, &buffer) in arena.segments().handles().iter().enumerate() {
-                let end = start + (index as u64 + 1) * width - 1;
-                ensure!(ctx.windows_buffer(end) == Some((buffer, width - 1, 1)),
-                    "title address translation failed for segment {index}");
-            }
-        },
-        Err(reason) => eprintln!("  Title memory unavailable: {reason}"),
+    if let Some(facts) = ctx.arena_facts() {
+        eprintln!("  maxBufferSize = {:#x}, sparseAddressSpaceSize = {:#x}",
+            facts.max_buffer_size, facts.sparse_address_space);
+    }
+    let provider = ctx.title_provider().map_err(|reason| anyhow!("Title memory unavailable: {reason}"))?;
+    if let Some(arena) = provider.arena() {
+        let count = arena.segments().handles().len();
+        let start = arena.base() + arena.origin();
+        let width = (arena.span() - arena.origin()) / count as u64;
+        eprintln!("  Title memory = {count} buffers, width = {width:#x}, span = {:#x}, start = {start:#x}",
+            arena.span());
+        for (index, &buffer) in arena.segments().handles().iter().enumerate() {
+            let first = start + index as u64 * width;
+            let last = first + (width - 1);
+            ensure!(ctx.windows_buffer(first) == Some((buffer, 0, width))
+                    && ctx.windows_buffer(last) == Some((buffer, width - 1, 1)),
+                "title address translation failed for segment {index} ({first:#x}..={last:#x})");
+        }
     }
     eprintln!("[4/5] Win32 surface / SDR swapchain / RGB test frame");
     let window = pengvin_win32::window::title_window().context("creating a Win32 window")?;

@@ -1753,6 +1753,7 @@ impl VkContext {
                 },
                 arena::SPAN,
                 arena_facts.map_or(arena::SPAN, |facts| facts.max_buffer_size),
+                arena_facts.map_or(arena::SPAN, |facts| facts.sparse_address_space),
             )
             .and_then(|arena| {
                 let on = feed::On {

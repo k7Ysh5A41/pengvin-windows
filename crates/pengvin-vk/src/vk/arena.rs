@@ -1131,6 +1131,45 @@ impl<C: Card> Arena<C> {
         self.inner().table.rollback_batch(undo);
     }
 
+    /// For win-check only, before any title has acquired the arena. Bind two
+    /// pages around each internal boundary in one sparse submission. The
+    /// regular submit_one_shot path waits for this bind via card_waits.
+    #[cfg(any(windows, test))]
+    pub fn with_segment_probe(
+        &self,
+        check: impl FnOnce(&[u64]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let parts = self.segments.as_ref().ok_or("missing sparse segments")?;
+        let count = parts.handles().len() as u64;
+        if count == 1 {
+            return Ok(());
+        }
+        let width = (self.span - self.origin) / count;
+        let page = self.page;
+        if page > CHUNK || width < 2 * page || !width.is_multiple_of(page) {
+            return Err(format!("unsupported sparse test layout: page={page:#x}, width={width:#x}"));
+        }
+        let boundaries: Vec<_> = (1..count).map(|i| self.origin + i * width).collect();
+        let ranges: Vec<_> = boundaries.iter().map(|&at| (at - page, 2 * page)).collect();
+        {
+            let mut inner = self.inner();
+            if !inner.table.mapped.is_empty() || !inner.table.held.is_empty() {
+                return Err("sparse test requires an unused title arena".into());
+            }
+            for &(at, len) in &ranges {
+                inner.table.map(at, len);
+            }
+        }
+        let result = self.flush_with_commit(
+            &ranges, &HashMap::new(), &[], &|_| Err(VK_ERROR_INITIALIZATION_FAILED), |_, _| {},
+        ).map_err(|e| format!("vkQueueBindSparse for boundary probe: {e}"))
+            .and_then(|_| check(&boundaries));
+        for &(at, len) in &ranges {
+            self.unmap(at, len);
+        }
+        result
+    }
+
     #[cfg(test)]
     pub fn flush(&self, give: &[(u64, u64)], stopped: Stopped<'_>) -> Result<u64, VkResult> {
         self.flush_with_commit(give, &HashMap::new(), &[], stopped, |_, _| {})
@@ -1647,16 +1686,16 @@ impl Arena<VkCard> {
     }
 
     fn make(on: On<'_>, span: u64, idle: Duration) -> Result<Self, ArenaMissing> {
-        Self::make_parts(on, span, span, idle)
+        Self::make_parts(on, span, span, span, idle)
     }
 
-    pub(crate) fn with_limit(on: On<'_>, span: u64, limit: u64) -> Result<Self, ArenaMissing> {
+    pub(crate) fn with_limit(on: On<'_>, span: u64, limit: u64, sparse_space: u64) -> Result<Self, ArenaMissing> {
         let width = super::segments::width(span, limit)
             .ok_or(ArenaMissing::BufferSize { has: limit, needs: span })?;
-        Self::make_parts(on, span, width, IDLE)
+        Self::make_parts(on, span, width, sparse_space, IDLE)
     }
 
-    fn make_parts(on: On<'_>, span: u64, width: u64, idle: Duration) -> Result<Self, ArenaMissing> {
+    fn make_parts(on: On<'_>, span: u64, width: u64, sparse_space: u64, idle: Duration) -> Result<Self, ArenaMissing> {
         let On {
             device,
             dev,
@@ -1666,6 +1705,9 @@ impl Arena<VkCard> {
             ..
         } = on;
         let failed = |call, result| ArenaMissing::Made { call, result };
+        if width == 0 {
+            return Err(failed("zero sparse buffer width", VK_ERROR_INITIALIZATION_FAILED));
+        }
         let Some(queue_bind_sparse): Option<PFN_vkQueueBindSparse> =
             (unsafe { load_device_fn(on.get_device_proc_addr, device, c"vkQueueBindSparse") })
         else {
@@ -1751,48 +1793,50 @@ impl Arena<VkCard> {
             }
         }
         let part_size = width - origin;
-        let mut parts = Vec::new();
-        let discard = |parts: &[(u64, VkBuffer)]| {
-            for &(_, handle) in parts {
-                unsafe { (dev.destroy_buffer)(device, handle, std::ptr::null()) };
+        let destroy = |handle| unsafe { (dev.destroy_buffer)(device, handle, std::ptr::null()) };
+        let made = super::segments::reserve(
+            part_size,
+            (span / width) as usize,
+            sparse_space,
+            || {
+                let b = if buffer != VK_NULL_HANDLE {
+                    std::mem::replace(&mut buffer, VK_NULL_HANDLE)
+                } else {
+                    let (made, b) = create(sparse, part_size, std::ptr::null());
+                    if made != VK_SUCCESS {
+                        return Err(failed("vkCreateBuffer(sparse segment)", made));
+                    }
+                    b
+                };
+                Ok((address_of(b), b))
+            },
+            destroy,
+        );
+        let (address, segments) = match made {
+            Ok(layout) => layout,
+            Err(reason) => {
+                unsafe { (dev.destroy_semaphore)(device, clock, std::ptr::null()) };
+                return Err(reason);
             }
-            unsafe { (dev.destroy_semaphore)(device, clock, std::ptr::null()) };
-        };
-        if buffer != VK_NULL_HANDLE {
-            parts.push((address_of(buffer), buffer));
-        } else {
-            for _ in 0..span / width {
-                let (made, b) = create(sparse, part_size, std::ptr::null());
-                if made != VK_SUCCESS {
-                    discard(&parts);
-                    return Err(failed("vkCreateBuffer(sparse segment)", made));
-                }
-                parts.push((address_of(b), b));
-            }
-        }
-        let Some(segments) = Segments::linear(part_size, &mut parts) else {
-            let gap = parts.windows(2).position(|w| w[0].0.checked_add(part_size) != Some(w[1].0));
-            tracing::error!(count=parts.len(), part_size, ?gap,
-                spacing=?gap.map(|i| parts[i+1].0.saturating_sub(parts[i].0)),
-                "sparse buffer device addresses do not form one linear address space");
-            discard(&parts);
-            return Err(failed("non-contiguous sparse buffer device addresses", VK_ERROR_INITIALIZATION_FAILED));
         };
         let buffer = segments.handles()[0];
         let give_up = |missing| {
-            discard(&parts);
+            for &handle in segments.handles() {
+                destroy(handle);
+            }
+            unsafe { (dev.destroy_semaphore)(device, clock, std::ptr::null()) };
             Err(missing)
         };
         let mut needs = VkMemoryRequirements::default();
         needs.memoryTypeBits = u32::MAX;
-        for &(_, handle) in &parts {
+        for &handle in segments.handles() {
             let mut req = VkMemoryRequirements::default();
             unsafe { (dev.get_buffer_memory_requirements)(device, handle, &mut req) };
             needs.memoryTypeBits &= req.memoryTypeBits;
             needs.alignment = needs.alignment.max(req.alignment);
         }
-        if parts.len() > 1 {
-            tracing::info!(count=parts.len(), part_size, span, "verified linear sparse buffer segments");
+        if segments.handles().len() > 1 {
+            tracing::info!(count=segments.handles().len(), part_size, span, "verified linear sparse buffer segments");
         }
         let Some(card_memory) = ArenaFacts::card_memory(on.memory, needs.memoryTypeBits) else {
             return give_up(ArenaMissing::CardMemory);
@@ -1804,7 +1848,6 @@ impl Arena<VkCard> {
                 VK_ERROR_INITIALIZATION_FAILED,
             ));
         }
-        let address = address_of(buffer);
         let base = address.wrapping_sub(origin);
         // Out-of-range ray nodes read a uvec4 at the base with Aligned 16.
         // Subtracting the page-aligned origin preserves that alignment.
@@ -2374,6 +2417,44 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn sparse_probe_binds_only_boundary_pages_before_readback() {
+        let card = Stub(Default::default(), Instant::now());
+        let width = 2u64 << 30;
+        let mut arena = Arena::with(card.clone(), CLOCK, width, 0, 64 * width, PAGE, IDLE);
+        let mut buffers: Vec<_> = (1..=64).map(|n| (n * width, n)).collect();
+        arena.segments = Segments::linear(width, &mut buffers);
+        let result = arena.with_segment_probe(|edges| {
+            assert_eq!(edges.len(), 63);
+            assert_eq!(arena.wait(), Some((CLOCK, 1)));
+            assert_eq!(card.0.lock().unwrap().binds.len(), 1);
+            assert_eq!(arena.pieces(), 126);
+            for &at in edges {
+                assert!(arena.bound(at - 1).is_some());
+                assert!(arena.bound(at).is_some());
+                assert_ne!(arena.bound(at - 1), arena.bound(at));
+                assert!(arena.bound(at + PAGE).is_none());
+            }
+            Err("readback failed".into())
+        });
+        assert_eq!(result, Err("readback failed".into()));
+        assert!(arena.inner().table.mapped.is_empty());
+    }
+
+    #[test]
+    fn sparse_probe_never_touches_a_live_mapping_or_reads_after_a_failed_bind() {
+        let (mut arena, card) = arena();
+        arena.segments = Segments::linear(SMALL / 2, &mut [(SMALL, 1), (SMALL + SMALL / 2, 2)]);
+        arena.map(0, PAGE);
+        assert!(arena.with_segment_probe(|_| panic!()).is_err());
+        assert_eq!(arena.inner().table.mapped.get(&0), Some(&PAGE));
+        arena.unmap(0, PAGE);
+        card.0.lock().unwrap().refuse = Some(VK_ERROR_DEVICE_LOST);
+        assert!(arena.with_segment_probe(|_| panic!()).is_err());
+        assert!(arena.inner().table.mapped.is_empty());
+        assert_eq!(arena.wait(), None);
+    }
+
+    #[test]
     fn a_first_bind_waits_for_nothing_and_later_submissions_wait_for_it() {
         let (arena, card) = arena();
         let stops = std::cell::Cell::new(0);
@@ -2862,6 +2943,47 @@ pub(super) mod tests {
         assert_eq!(ran, VK_SUCCESS, "what was sent has run");
         unsafe { (ctx.dev.destroy_fence)(ctx.device, sent.fence, std::ptr::null()) };
         unsafe { (ctx.dev.destroy_command_pool)(ctx.device, sent.pool, std::ptr::null()) };
+    }
+
+    #[test]
+    #[ignore = "hardware: Vulkan sparse buffers with a contiguous 32 MiB device address range"]
+    fn segmented_sparse_round_trip_on_the_card() {
+        let ctx = VkContext::global().expect("Vulkan context");
+        let width = 512 << 10;
+        let span = 64 * width;
+        let facts = ctx.arena_facts().expect("stock Vulkan driver");
+        assert!(facts.max_buffer_size >= width && facts.sparse_address_space >= span);
+        let arena = Arena::with_limit(ctx.arena_host().unwrap(), span, width, facts.sparse_address_space)
+            .expect("64 contiguous sparse buffers");
+        let sent = host_buffer(ctx, 63 * 16, SOURCE);
+        let back = host_buffer(ctx, 63 * 16, DESTINATION);
+        let bytes = pattern(63 * 16, 31);
+        fill(&sent, &bytes);
+        arena.with_segment_probe(|edges| {
+            assert_eq!(edges.len(), 63);
+            let bind = arena.wait().unwrap();
+            let copies = send(ctx, ctx.graphics_queue(), &[bind], &[], |cmd| {
+                for (i, &edge) in edges.iter().enumerate() {
+                    arena.segments().pieces(edge - 8, 16, |buffer, off, done, n| {
+                        copy(ctx, cmd, (sent.buffer, 16 * i as u64 + done), (buffer, off), n);
+                    }).unwrap();
+                }
+                for_a_copy(ctx, cmd);
+                // Read independently by handle so a symmetric offset bug cannot pass.
+                for (i, pair) in arena.segments().handles().windows(2).enumerate() {
+                    let dst = 16 * i as u64;
+                    copy(ctx, cmd, (pair[0], width - 8), (back.buffer, dst), 8);
+                    copy(ctx, cmd, (pair[1], 0), (back.buffer, dst + 8), 8);
+                }
+                for_the_cpu(ctx, cmd);
+            });
+            finish(ctx, copies);
+            Ok(())
+        }).unwrap();
+        assert_eq!(read(&back, 63 * 16), bytes);
+        ctx.destroy_buffer_alloc(sent);
+        ctx.destroy_buffer_alloc(back);
+        unsafe { arena.destroy() };
     }
 
     #[test]
