@@ -108,6 +108,20 @@ pub fn check(cpu_only: bool) -> Result<()> {
     eprintln!("[2/5] Windows title address range / 64 KiB");
     memory().context("title memory")?;
     pengvin_loader::check_windows_image().context("PE image and Winsock")?;
+    {
+        use pengvin_gpu::vk::segments::{Segments, width};
+        let span = 128u64 << 30;
+        let step = width(span, 2u64 << 30).context("2 GiB segments")?;
+        let mut buffers: Vec<_> = (1..=64).rev().map(|i| (i * step, i)).collect();
+        let layout = Segments::linear(step, &mut buffers).context("segment order")?;
+        let mut pieces = Vec::new();
+        layout.pieces(step - 4, 12, |b, off, done, n| pieces.push((b, off, done, n)))
+            .context("segment boundary")?;
+        ensure!(pieces == [(1, step - 4, 0, 4), (2, 0, 4, 8)], "invalid copy offsets");
+        buffers[37].0 += 65536;
+        ensure!(Segments::linear(step, &mut buffers).is_none(), "address gap went undetected");
+        eprintln!("Synthetic 64-buffer address layout / boundary / gap checks OK");
+    }
     if cpu_only {
         eprintln!("OK (graphics skipped)");
         return Ok(());
@@ -124,10 +138,27 @@ pub fn check(cpu_only: bool) -> Result<()> {
     });
     let ctx = pengvin_gpu::vk::VkContext::global().context("Vulkan device creation")?;
     eprintln!("  Selected {}", ctx.device_name);
+    eprintln!("  Address commands = {}, AMD buffer marker = {}",
+        ctx.extensions.device_address_commands, ctx.extensions.buffer_marker);
+    match ctx.title_provider() {
+        Ok(p) => if let Some(arena) = p.arena() {
+            let count = arena.segments().handles().len();
+            eprintln!("  Title memory = {} buffers, span = {:#x}, base = {:#x}",
+                count, arena.span(), arena.base());
+            let start = arena.base() + arena.origin();
+            let width = (arena.span() - arena.origin()) / count as u64;
+            for (index, &buffer) in arena.segments().handles().iter().enumerate() {
+                let end = start + (index as u64 + 1) * width - 1;
+                ensure!(ctx.windows_buffer(end) == Some((buffer, width - 1, 1)),
+                    "title address translation failed for segment {index}");
+            }
+        },
+        Err(reason) => eprintln!("  Title memory unavailable: {reason}"),
+    }
     eprintln!("[4/5] Win32 surface / SDR swapchain / RGB test frame");
     let window = pengvin_win32::window::title_window().context("creating a Win32 window")?;
     pengvin_gpu::splash::check_windows_present(ctx, window).context("Windows presentation")?;
-    eprintln!("[5/5] D3D12X backend");
+    eprintln!("[5/5] D3D12X backend / GPU transfer and readback");
     pengvin_gpu::check_windows_backend().map_err(anyhow::Error::msg).context("graphics initialization")?;
     eprintln!("OK (no title loaded)");
     Ok(())

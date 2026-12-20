@@ -33,7 +33,23 @@ pub fn compact(at: libc::time_t) -> String {
 }
 
 pub fn iso(at: libc::time_t) -> String {
-    format(at, c"%Y-%m-%dT%H:%M:%S%z")
+    #[cfg(unix)]
+    { format(at, c"%Y-%m-%dT%H:%M:%S%z") }
+    // Older Windows CRTs print the localized zone name in the system
+    // code page for %z. Use UTC in machine-readable session metadata.
+    #[cfg(windows)]
+    {
+        unsafe extern "C" {
+            fn _gmtime64_s(tm_out: *mut libc::tm, t: *const i64) -> i32;
+        }
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let seconds = at as i64;
+        if unsafe { _gmtime64_s(&mut tm, &seconds) } != 0 {
+            return String::new();
+        }
+        format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)
+    }
 }
 
 /// "Dec 14" this year, "Dec 14, 2025" before it.

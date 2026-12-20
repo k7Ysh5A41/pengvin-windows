@@ -336,7 +336,9 @@ impl ArenaFacts {
             Some(ArenaMissing::SparseQueue)
         } else if self.sparse_address_space < span {
             Some(ArenaMissing::AddressSpace { has: self.sparse_address_space, needs: span })
-        } else if self.max_buffer_size < span {
+        } else if self.max_buffer_size < span
+            && !(cfg!(windows) && super::segments::width(span, self.max_buffer_size).is_some())
+        {
             Some(ArenaMissing::BufferSize { has: self.max_buffer_size, needs: span })
         } else if self.card_memory.is_none() {
             Some(ArenaMissing::CardMemory)

@@ -363,6 +363,10 @@ pub struct VkContext {
     pub shared_families: Vec<u32>,
     sparse_queue: Option<VkQueueHandle>,
     title_provider: Result<Provider, Refusal>,
+    // On Windows without KHR_device_address_commands, a staging allocation
+    // must be translated back into a buffer + offset at recording time.
+    #[cfg(windows)]
+    address_buffers: std::sync::RwLock<std::collections::BTreeMap<u64, (VkBuffer, u64)>>,
     arena_facts: Option<ArenaFacts>,
 
     pipeline_cache: VkPipelineCache,
@@ -1735,7 +1739,7 @@ impl VkContext {
         )
         .and_then(|choice| match (choice, driver, &sparse_queue) {
             (ProviderChoice::Driver, Some(Ok(driver)), _) => Ok(Provider::Driver(driver)),
-            (ProviderChoice::Arena, _, Some(queue)) => Arena::new(
+            (ProviderChoice::Arena, _, Some(queue)) => Arena::with_limit(
                 arena::On {
                     device,
                     dev: &dev,
@@ -1748,6 +1752,7 @@ impl VkContext {
                     capture_replay: en_vk12.bufferDeviceAddressCaptureReplay != 0,
                 },
                 arena::SPAN,
+                arena_facts.map_or(arena::SPAN, |facts| facts.max_buffer_size),
             )
             .and_then(|arena| {
                 let on = feed::On {
@@ -1758,7 +1763,7 @@ impl VkContext {
                     arena: arena.buffer(),
                     origin: arena.origin(),
                 };
-                match VkCopies::new(on) {
+                match VkCopies::with_segments(on, arena.segments().clone()) {
                     Ok((copies, clock)) => {
                         let watch =
                             Dirty::arena(driver_props.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY);
@@ -1801,6 +1806,7 @@ impl VkContext {
             push_descriptor = exts.push_descriptor,
             maint5 = exts.maintenance5,
             address_commands = exts.device_address_commands,
+            buffer_marker = exts.buffer_marker,
             unified_layouts = exts.unified_image_layouts,
             d16_s8 = format_support.d16_unorm_s8_uint,
             e5b9g9r9_color = format_support.e5b9g9r9_color,
@@ -1893,6 +1899,8 @@ impl VkContext {
             shared_families,
             sparse_queue,
             title_provider,
+            #[cfg(windows)]
+            address_buffers: Default::default(),
             arena_facts,
             graphics_queue,
             compute_queue,
@@ -2254,6 +2262,11 @@ impl VkContext {
             mapped = ptr.cast();
         }
 
+        #[cfg(windows)]
+        if device_address != 0 && !self.extensions.device_address_commands {
+            self.address_buffers.write().unwrap_or_else(|e| e.into_inner())
+                .insert(device_address, (buffer, size));
+        }
         Ok(VkBufferAlloc {
             buffer,
             memory,
@@ -2263,7 +2276,28 @@ impl VkContext {
         })
     }
 
+    /// Resolve a GPU address, never a guest CPU pointer. The last component
+    /// bounds the number of bytes usable in one VkBuffer command.
+    #[cfg(windows)]
+    pub fn windows_buffer(&self, address: u64) -> Option<(VkBuffer, u64, u64)> {
+        if let Some(arena) = self.title_provider().ok().and_then(Provider::arena)
+            && let Some(off) = address.checked_sub(arena.base()).and_then(|a| a.checked_sub(arena.origin()))
+            && let Some(part) = arena.segments().at(off)
+        {
+            return Some(part);
+        }
+        let buffers = self.address_buffers.read().unwrap_or_else(|e| e.into_inner());
+        let (&base, &(buffer, size)) = buffers.range(..=address).next_back()?;
+        let local = address - base;
+        (local < size).then(|| (buffer, local, size - local))
+    }
+
     pub fn destroy_buffer_alloc(&self, alloc: VkBufferAlloc) {
+        #[cfg(windows)]
+        if alloc.device_address != 0 && !self.extensions.device_address_commands {
+            self.address_buffers.write().unwrap_or_else(|e| e.into_inner())
+                .remove(&alloc.device_address);
+        }
         if !alloc.mapped.is_null() && alloc.memory != VK_NULL_HANDLE {
             unsafe { (self.dev.unmap_memory)(self.device, alloc.memory) };
         }

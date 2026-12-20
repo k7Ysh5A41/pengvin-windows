@@ -948,8 +948,8 @@ impl HostRtEngine {
         }
         let arena = self.ctx.title_provider().ok()?.arena()?;
         let off = va.checked_sub(arena.origin())?;
-        let end = off.checked_add(len)?;
-        (end <= arena.span()).then_some((arena.buffer(), off))
+        let (buffer, local, available) = arena.segments().at(off)?;
+        (len <= available).then_some((buffer, local))
     }
 
     fn title_scratch(&self, title_scratch_va: u64, size: u64) -> Option<u64> {

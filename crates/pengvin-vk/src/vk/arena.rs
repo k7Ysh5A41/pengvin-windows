@@ -9,6 +9,7 @@ use super::context::VkQueueHandle;
 use super::feed::Change;
 use super::ffi::*;
 use super::host::{ArenaFacts, ArenaMissing};
+use super::segments::Segments;
 
 pub const SPAN: u64 = pengvin_linux::mem::SPACE.end as u64;
 
@@ -975,6 +976,7 @@ impl FeedState {
 }
 
 pub struct Arena<C: Card = VkCard> {
+    segments: Option<Segments>,
     base: u64,
     origin: u64,
     span: u64,
@@ -999,6 +1001,7 @@ impl<C: Card> Arena<C> {
         idle: Duration,
     ) -> Self {
         Self {
+            segments: None,
             base,
             origin,
             span,
@@ -1280,6 +1283,7 @@ const PAGE: u64 = 64 << 10;
 
 pub struct VkCard {
     origin: u64,
+    segments: Segments,
     device: VkDevice,
     queue: VkQueueHandle,
     copy_queue: VkQueueHandle,
@@ -1367,12 +1371,10 @@ impl VkCard {
             let Some(&dst) = self.chunks.get(&copy.to.memory) else {
                 return Err(VK_ERROR_MEMORY_MAP_FAILED);
             };
-            let region = VkBufferCopy {
-                srcOffset: self.offset(copy.at)?,
-                dstOffset: copy.to.offset,
-                size: copy.size,
-            };
-            unsafe { (self.cmd_copy_buffer)(cmd, self.buffer, dst, 1, &region) };
+            self.segments.pieces(self.offset(copy.at)?, copy.size, |buffer, local, done, size| {
+                let region = VkBufferCopy { srcOffset: local, dstOffset: copy.to.offset + done, size };
+                unsafe { (self.cmd_copy_buffer)(cmd, buffer, dst, 1, &region) };
+            }).ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
         }
         crate::vk::probe::ending(cmd);
         let ended = unsafe { (self.end_command_buffer)(cmd) };
@@ -1557,23 +1559,23 @@ impl Card for VkCard {
         if self.buffer == VK_NULL_HANDLE {
             return Err(VK_ERROR_DEVICE_LOST);
         }
-        let pages = binds
-            .iter()
-            .map(|bind| {
-                Ok(VkSparseMemoryBind {
-                    resourceOffset: self.offset(bind.at)?,
-                    size: bind.size,
+        // Submit every segment under the same wait/signal pair. A page can
+        // be rebound to another memory offset, or unbound with VK_NULL_HANDLE.
+        let mut groups: BTreeMap<VkBuffer, Vec<VkSparseMemoryBind>> = BTreeMap::new();
+        for bind in binds {
+            self.segments.pieces(self.offset(bind.at)?, bind.size, |buffer, local, done, size| {
+                groups.entry(buffer).or_default().push(VkSparseMemoryBind {
+                    resourceOffset: local,
+                    size,
                     memory: bind.piece.map_or(VK_NULL_HANDLE, |piece| piece.memory),
-                    memoryOffset: bind.piece.map_or(0, |piece| piece.offset),
+                    memoryOffset: bind.piece.map_or(0, |piece| piece.offset + done),
                     flags: 0,
-                })
-            })
-            .collect::<Result<Vec<_>, VkResult>>()?;
-        let buffer = VkSparseBufferMemoryBindInfo {
-            buffer: self.buffer,
-            bindCount: pages.len() as u32,
-            pBinds: pages.as_ptr(),
-        };
+                });
+            }).ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
+        }
+        let buffers: Vec<_> = groups.iter().map(|(&buffer, pages)| VkSparseBufferMemoryBindInfo {
+            buffer, bindCount: pages.len() as u32, pBinds: pages.as_ptr(),
+        }).collect();
         let wait_semaphores: Vec<VkSemaphore> = waits.iter().map(|&(sem, _)| sem).collect();
         let wait_values: Vec<u64> = waits.iter().map(|&(_, value)| value).collect();
         let values = VkTimelineSemaphoreSubmitInfo {
@@ -1589,8 +1591,8 @@ impl Card for VkCard {
             pNext: (&raw const values).cast(),
             waitSemaphoreCount: wait_semaphores.len() as u32,
             pWaitSemaphores: wait_semaphores.as_ptr(),
-            bufferBindCount: 1,
-            pBufferBinds: &buffer,
+            bufferBindCount: buffers.len() as u32,
+            pBufferBinds: buffers.as_ptr(),
             imageOpaqueBindCount: 0,
             pImageOpaqueBinds: std::ptr::null(),
             imageBindCount: 0,
@@ -1645,6 +1647,16 @@ impl Arena<VkCard> {
     }
 
     fn make(on: On<'_>, span: u64, idle: Duration) -> Result<Self, ArenaMissing> {
+        Self::make_parts(on, span, span, idle)
+    }
+
+    pub(crate) fn with_limit(on: On<'_>, span: u64, limit: u64) -> Result<Self, ArenaMissing> {
+        let width = super::segments::width(span, limit)
+            .ok_or(ArenaMissing::BufferSize { has: limit, needs: span })?;
+        Self::make_parts(on, span, width, IDLE)
+    }
+
+    fn make_parts(on: On<'_>, span: u64, width: u64, idle: Duration) -> Result<Self, ArenaMissing> {
         let On {
             device,
             dev,
@@ -1725,7 +1737,7 @@ impl Arena<VkCard> {
         };
         let mut origin = 0;
         let mut buffer = VK_NULL_HANDLE;
-        if on.capture_replay && span > origin_want {
+        if width == span && on.capture_replay && span > origin_want {
             let (made, b) = create(
                 sparse | VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT,
                 span - origin_want,
@@ -1738,27 +1750,55 @@ impl Arena<VkCard> {
                 unsafe { (dev.destroy_buffer)(device, b, std::ptr::null()) };
             }
         }
-        if buffer == VK_NULL_HANDLE {
-            let (made, b) = create(sparse, span, std::ptr::null());
-            if made != VK_SUCCESS {
-                unsafe { (dev.destroy_semaphore)(device, clock, std::ptr::null()) };
-                return Err(failed("vkCreateBuffer", made));
+        let part_size = width - origin;
+        let mut parts = Vec::new();
+        let discard = |parts: &[(u64, VkBuffer)]| {
+            for &(_, handle) in parts {
+                unsafe { (dev.destroy_buffer)(device, handle, std::ptr::null()) };
             }
-            buffer = b;
-        }
-        let size = span - origin;
-        let give_up = |missing| {
-            unsafe { (dev.destroy_buffer)(device, buffer, std::ptr::null()) };
             unsafe { (dev.destroy_semaphore)(device, clock, std::ptr::null()) };
+        };
+        if buffer != VK_NULL_HANDLE {
+            parts.push((address_of(buffer), buffer));
+        } else {
+            for _ in 0..span / width {
+                let (made, b) = create(sparse, part_size, std::ptr::null());
+                if made != VK_SUCCESS {
+                    discard(&parts);
+                    return Err(failed("vkCreateBuffer(sparse segment)", made));
+                }
+                parts.push((address_of(b), b));
+            }
+        }
+        let Some(segments) = Segments::linear(part_size, &mut parts) else {
+            let gap = parts.windows(2).position(|w| w[0].0.checked_add(part_size) != Some(w[1].0));
+            tracing::error!(count=parts.len(), part_size, ?gap,
+                spacing=?gap.map(|i| parts[i+1].0.saturating_sub(parts[i].0)),
+                "sparse buffer device addresses do not form one linear address space");
+            discard(&parts);
+            return Err(failed("non-contiguous sparse buffer device addresses", VK_ERROR_INITIALIZATION_FAILED));
+        };
+        let buffer = segments.handles()[0];
+        let give_up = |missing| {
+            discard(&parts);
             Err(missing)
         };
         let mut needs = VkMemoryRequirements::default();
-        unsafe { (dev.get_buffer_memory_requirements)(device, buffer, &mut needs) };
+        needs.memoryTypeBits = u32::MAX;
+        for &(_, handle) in &parts {
+            let mut req = VkMemoryRequirements::default();
+            unsafe { (dev.get_buffer_memory_requirements)(device, handle, &mut req) };
+            needs.memoryTypeBits &= req.memoryTypeBits;
+            needs.alignment = needs.alignment.max(req.alignment);
+        }
+        if parts.len() > 1 {
+            tracing::info!(count=parts.len(), part_size, span, "verified linear sparse buffer segments");
+        }
         let Some(card_memory) = ArenaFacts::card_memory(on.memory, needs.memoryTypeBits) else {
             return give_up(ArenaMissing::CardMemory);
         };
         let page = needs.alignment.max(PAGE);
-        if !size.is_multiple_of(page) || !origin.is_multiple_of(page) {
+        if !part_size.is_multiple_of(page) || !origin.is_multiple_of(page) {
             return give_up(failed(
                 "vkGetBufferMemoryRequirements (alignment)",
                 VK_ERROR_INITIALIZATION_FAILED,
@@ -1788,6 +1828,7 @@ impl Arena<VkCard> {
             return give_up(failed("vkCreateCommandPool", made));
         }
         let card = VkCard {
+            segments: segments.clone(),
             origin,
             device,
             queue,
@@ -1817,7 +1858,13 @@ impl Arena<VkCard> {
             cmd_copy_buffer: dev.cmd_copy_buffer,
             queue_submit2: dev.queue_submit2,
         };
-        Ok(Self::with(card, clock, base, origin, span, page, idle))
+        let mut arena = Self::with(card, clock, base, origin, span, page, idle);
+        arena.segments = Some(segments);
+        Ok(arena)
+    }
+
+    pub fn segments(&self) -> &Segments {
+        self.segments.as_ref().expect("VkCard always owns at least one sparse buffer")
     }
 
     pub fn buffer(&self) -> VkBuffer {
@@ -1850,7 +1897,9 @@ impl VkCard {
         }
         self.copy_running.clear();
         self.copy_spare.clear();
-        unsafe { (self.destroy_buffer)(self.device, self.buffer, std::ptr::null()) };
+        for &buffer in self.segments.handles() {
+            unsafe { (self.destroy_buffer)(self.device, buffer, std::ptr::null()) };
+        }
         for (memory, chunk_buf) in self.chunks.drain() {
             unsafe { (self.destroy_buffer)(self.device, chunk_buf, std::ptr::null()) };
             unsafe { (self.free_memory)(self.device, memory, std::ptr::null()) };

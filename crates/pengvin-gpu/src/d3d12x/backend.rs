@@ -1216,6 +1216,8 @@ pub(crate) struct ShaderObjectFns {
 }
 
 pub(crate) struct VkFns {
+    #[cfg(windows)]
+    buffer_commands: Option<buffer_commands::Commands>,
     create_command_pool: PfnCreateCommandPool,
     destroy_command_pool: PfnDestroyCommandPool,
     reset_command_pool: PfnResetCommandPool,
@@ -1543,12 +1545,18 @@ unsafe fn load_opt<T: Copy>(
     Some(unsafe { std::mem::transmute_copy(&f) })
 }
 
+#[cfg(windows)]
+mod buffer_commands;
+#[cfg(windows)]
+pub(crate) mod transfer_check;
+
 fn load_backend_fns(
     dev: VkDevice,
     proc: crate::vk::ffi::PFN_vkGetDeviceProcAddr,
     device_name: &str,
     shader_module_identifier: bool,
     conservative_rasterization: bool,
+    #[cfg(windows)] use_buffer_commands: bool,
 ) -> Result<VkFns, crate::vk::host::Refusal> {
     const DEVICE_ADDRESS_COMMANDS: &str = "VK_KHR_device_address_commands";
     const DEVICE_ADDRESS_INDIRECT_COUNT: &str =
@@ -1566,6 +1574,28 @@ fn load_backend_fns(
         ($name:literal $(, $alias:literal)?) => {
             unsafe { load_opt(dev, proc, $name) }$(.or_else(|| unsafe { load_opt(dev, proc, $alias) }))?
         };
+    }
+
+    #[cfg(windows)]
+    let buffer_commands = if use_buffer_commands {
+        let commands = buffer_commands::Commands::load(dev, proc, device_name)?;
+        tracing::info!("Windows Vulkan: using VkBuffer commands for GPU addresses");
+        Some(commands)
+    } else {
+        None
+    };
+    macro_rules! address {
+        ($fallback:ident, $entry:literal => $extension:expr) => {{
+            #[cfg(windows)]
+            let command = if buffer_commands.is_some() {
+                buffer_commands::$fallback as _
+            } else {
+                load!(required $entry => $extension)
+            };
+            #[cfg(not(windows))]
+            let command = load!(required $entry => $extension);
+            command
+        }};
     }
 
     Ok(VkFns {
@@ -1656,20 +1686,20 @@ fn load_backend_fns(
         cmd_resolve_image: load!(required c"vkCmdResolveImage" => "Vulkan 1.0"),
         cmd_clear_color_image: load!(required c"vkCmdClearColorImage" => "Vulkan 1.0"),
         cmd_clear_attachments: load!(required c"vkCmdClearAttachments" => "Vulkan 1.0"),
-        cmd_bind_index_buffer3: load!(required c"vkCmdBindIndexBuffer3KHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_draw_indirect2: load!(required c"vkCmdDrawIndirect2KHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_draw_indexed_indirect2: load!(required c"vkCmdDrawIndexedIndirect2KHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_draw_indirect_count2: load!(required c"vkCmdDrawIndirectCount2KHR" => DEVICE_ADDRESS_INDIRECT_COUNT),
-        cmd_draw_indexed_indirect_count2: load!(required c"vkCmdDrawIndexedIndirectCount2KHR" => DEVICE_ADDRESS_INDIRECT_COUNT),
-        cmd_dispatch_indirect2: load!(required c"vkCmdDispatchIndirect2KHR" => DEVICE_ADDRESS_COMMANDS),
+        cmd_bind_index_buffer3: address!(cmd_bind_index_buffer3, c"vkCmdBindIndexBuffer3KHR" => DEVICE_ADDRESS_COMMANDS),
+        cmd_draw_indirect2: address!(cmd_draw_indirect2, c"vkCmdDrawIndirect2KHR" => DEVICE_ADDRESS_COMMANDS),
+        cmd_draw_indexed_indirect2: address!(cmd_draw_indexed_indirect2, c"vkCmdDrawIndexedIndirect2KHR" => DEVICE_ADDRESS_COMMANDS),
+        cmd_draw_indirect_count2: address!(cmd_draw_indirect_count2, c"vkCmdDrawIndirectCount2KHR" => DEVICE_ADDRESS_INDIRECT_COUNT),
+        cmd_draw_indexed_indirect_count2: address!(cmd_draw_indexed_indirect_count2, c"vkCmdDrawIndexedIndirectCount2KHR" => DEVICE_ADDRESS_INDIRECT_COUNT),
+        cmd_dispatch_indirect2: address!(cmd_dispatch_indirect2, c"vkCmdDispatchIndirect2KHR" => DEVICE_ADDRESS_COMMANDS),
         cmd_draw_mesh_tasks_indirect2: load!(c"vkCmdDrawMeshTasksIndirect2EXT"),
         cmd_draw_mesh_tasks_indirect_count2: load!(c"vkCmdDrawMeshTasksIndirectCount2EXT"),
-        cmd_copy_memory: load!(required c"vkCmdCopyMemoryKHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_copy_memory_to_image: load!(required c"vkCmdCopyMemoryToImageKHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_copy_image_to_memory: load!(required c"vkCmdCopyImageToMemoryKHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_update_memory: load!(required c"vkCmdUpdateMemoryKHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_fill_memory: load!(required c"vkCmdFillMemoryKHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_write_marker: load!(required c"vkCmdWriteMarkerToMemoryAMD" => "VK_KHR_device_address_commands with VK_AMD_buffer_marker"),
+        cmd_copy_memory: address!(cmd_copy_memory, c"vkCmdCopyMemoryKHR" => DEVICE_ADDRESS_COMMANDS),
+        cmd_copy_memory_to_image: address!(cmd_copy_memory_to_image, c"vkCmdCopyMemoryToImageKHR" => DEVICE_ADDRESS_COMMANDS),
+        cmd_copy_image_to_memory: address!(cmd_copy_image_to_memory, c"vkCmdCopyImageToMemoryKHR" => DEVICE_ADDRESS_COMMANDS),
+        cmd_update_memory: address!(cmd_update_memory, c"vkCmdUpdateMemoryKHR" => DEVICE_ADDRESS_COMMANDS),
+        cmd_fill_memory: address!(cmd_fill_memory, c"vkCmdFillMemoryKHR" => DEVICE_ADDRESS_COMMANDS),
+        cmd_write_marker: address!(cmd_write_marker, c"vkCmdWriteMarkerToMemoryAMD" => "VK_KHR_device_address_commands with VK_AMD_buffer_marker"),
         create_query_pool: load!(required c"vkCreateQueryPool" => "Vulkan 1.0"),
         destroy_query_pool: load!(required c"vkDestroyQueryPool" => "Vulkan 1.0"),
         reset_query_pool: load!(required c"vkResetQueryPool" => "Vulkan 1.2"),
@@ -1678,9 +1708,11 @@ fn load_backend_fns(
         get_query_pool_results: load!(c"vkGetQueryPoolResults"),
         cmd_begin_query: load!(required c"vkCmdBeginQuery" => "Vulkan 1.0"),
         cmd_end_query: load!(required c"vkCmdEndQuery" => "Vulkan 1.0"),
-        cmd_copy_query_results: load!(required c"vkCmdCopyQueryPoolResultsToMemoryKHR" => DEVICE_ADDRESS_COMMANDS),
+        cmd_copy_query_results: address!(cmd_copy_query_results, c"vkCmdCopyQueryPoolResultsToMemoryKHR" => DEVICE_ADDRESS_COMMANDS),
         cmd_begin_conditional_rendering: load!(c"vkCmdBeginConditionalRendering2EXT"),
         cmd_end_conditional_rendering: load!(c"vkCmdEndConditionalRenderingEXT"),
+        #[cfg(windows)]
+        buffer_commands,
     })
 }
 
@@ -1709,6 +1741,8 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         &ctx.device_name,
         ctx.extensions.shader_module_identifier,
         ctx.extensions.conservative_rasterization,
+        #[cfg(windows)]
+        !ctx.extensions.device_address_commands,
     ) {
         Ok(fns) => fns,
         Err(refusal) => {
@@ -4198,7 +4232,7 @@ mod tests {
             let name = unsafe { CStr::from_ptr(name) };
             (!missing.contains(&name)).then_some(unused_device_entry)
         }
-        load_backend_fns(&raw const missing as usize, test_device_proc_addr, "test device", shader_module_identifier, true)
+        load_backend_fns(&raw const missing as usize, test_device_proc_addr, "test device", shader_module_identifier, true, #[cfg(windows)] false)
     }
 
     #[test]

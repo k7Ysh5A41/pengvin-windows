@@ -1,6 +1,7 @@
 
 pub mod anti_lag;
 pub mod arena;
+pub mod segments;
 pub mod compose;
 pub mod context;
 pub mod descriptors;

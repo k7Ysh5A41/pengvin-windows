@@ -105,7 +105,8 @@ pub fn on_failure(report: fn(&str) -> !) {
 /// Use the same device, queue and command checks as the title, without mapping a title.
 #[cfg(windows)]
 pub fn check_windows_backend() -> Result<(), String> {
-    d3d12x::ready()
+    d3d12x::ready()?;
+    d3d12x::backend::transfer_check::run()
 }
 
 pub fn title_memory_off_limits() -> Option<String> {

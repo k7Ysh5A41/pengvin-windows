@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 
 use super::super::context::VkQueueHandle;
 use super::super::ffi::*;
+use super::super::segments::Segments;
 use super::super::host::ArenaMissing;
 use super::{Copies, Region, SendResult};
 
@@ -105,6 +106,7 @@ pub struct On<'a> {
 }
 
 pub struct VkCopies {
+    segments: Option<Segments>,
     device: VkDevice,
     queue: VkQueueHandle,
     arena: VkBuffer,
@@ -186,6 +188,14 @@ fn staging_type(memory: &VkPhysicalDeviceMemoryProperties, allowed: u32) -> Opti
 }
 
 impl VkCopies {
+    pub(crate) fn with_segments(on: On<'_>, segments: Segments) -> Result<(Self, VkSemaphore), ArenaMissing> {
+        let (mut copies, clock) = Self::new(on)?;
+        if segments.handles().len() > 1 {
+            copies.segments = Some(segments);
+        }
+        Ok((copies, clock))
+    }
+
     pub fn new(on: On<'_>) -> Result<(Self, VkSemaphore), ArenaMissing> {
         let On {
             device,
@@ -213,6 +223,7 @@ impl VkCopies {
             return Err(unmade("vkCreateSemaphore", made));
         }
         let mut copies = Self {
+            segments: None,
             device,
             queue,
             arena,
@@ -390,19 +401,28 @@ impl VkCopies {
             let dst = dst
                 .checked_sub(self.origin)
                 .ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
-            unsafe { (self.cmd_fill_buffer)(cmd, self.arena, dst, len, 0) };
+            if let Some(parts) = &self.segments {
+                parts.pieces(dst, len, |buffer, off, _, n| {
+                    unsafe { (self.cmd_fill_buffer)(cmd, buffer, off, n, 0) };
+                }).ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
+            } else {
+                unsafe { (self.cmd_fill_buffer)(cmd, self.arena, dst, len, 0) };
+            }
         }
         if !regions.is_empty() {
             fill_buffer_copies(self.origin, at, regions, &mut self.copies_buf)?;
-            unsafe {
-                (self.cmd_copy_buffer)(
-                    cmd,
-                    self.staging,
-                    self.arena,
-                    self.copies_buf.len() as u32,
-                    self.copies_buf.as_ptr(),
-                )
-            };
+            if let Some(parts) = &self.segments {
+                for region in &self.copies_buf {
+                    parts.pieces(region.dstOffset, region.size, |buffer, dst, done, size| {
+                        let copy = VkBufferCopy { srcOffset: region.srcOffset + done, dstOffset: dst, size };
+                        unsafe { (self.cmd_copy_buffer)(cmd, self.staging, buffer, 1, &copy) };
+                    }).ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
+                }
+            } else {
+                unsafe {
+                    (self.cmd_copy_buffer)(cmd, self.staging, self.arena, self.copies_buf.len() as u32, self.copies_buf.as_ptr())
+                };
+            }
         }
         crate::vk::probe::ending(cmd);
         let ended = unsafe { (self.end_command_buffer)(cmd) };
