@@ -1,4 +1,6 @@
 mod builder;
+mod compact;
+pub use compact::compact_compute;
 mod c2;
 pub use c2::{SUN_BIAS_WORD, SUN_INSET, sun_caster_program, sun_mask_program};
 mod cfg;

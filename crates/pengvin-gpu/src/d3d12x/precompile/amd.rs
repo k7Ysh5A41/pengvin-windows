@@ -3,9 +3,21 @@
 use std::sync::{Condvar, Mutex};
 
 pub(super) const LARGE: usize = 64 * 1024;
-const EXTRA_LARGE: usize = 2 * 1024 * 1024;
+pub(super) const EXTRA_LARGE: usize = 1_250_000;
 const HEADROOM: u64 = 8 << 30;
 pub(super) const MAX: usize = 8;
+
+// Driver memory peaks long after the dispatch decision. Charge for the
+// original module, before driver-side compaction. Eight simultaneous ~1.2M
+// word modules exhausted headroom even on a 64 GiB machine.
+fn charge(words: usize) -> usize {
+    match words {
+        EXTRA_LARGE.. => MAX,
+        1_000_000.. => 4,
+        900_000.. => 2,
+        _ => 1,
+    }
+}
 
 // Allow four GiB of *available* physical and commit capacity per lane.
 // Cut back as soon as headroom falls; ramp up only after successful work.
@@ -38,7 +50,7 @@ fn exclusive(words: usize, large_limit: usize, headroom: impl Fn() -> Option<u64
 }
 
 struct State {
-    busy: [bool; MAX],
+    busy: [usize; MAX],
     limit: usize,
     waiting_exclusive: usize,
 }
@@ -46,7 +58,7 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            busy: [false; MAX],
+            busy: [0; MAX],
             limit: 2,
             waiting_exclusive: 0,
         }
@@ -56,22 +68,20 @@ impl Default for State {
 impl State {
     fn full(&self) -> bool {
         // A previous, wider window can still have work in the upper slots.
-        self.busy.iter().filter(|b| **b).count() >= self.limit
+        self.busy.iter().filter(|b| **b != 0).count() >= self.limit || self.load() >= MAX
     }
 
-    fn reserve(&mut self, alone: bool) -> Option<usize> {
-        if alone {
-            if self.busy.iter().any(|b| *b) {
-                return None;
-            }
-            self.busy.fill(true);
-            return Some(0);
-        }
-        if self.waiting_exclusive != 0 || self.full() {
+    fn load(&self) -> usize {
+        self.busy.iter().sum()
+    }
+
+    fn reserve(&mut self, units: usize) -> Option<usize> {
+        if (units < MAX && self.waiting_exclusive != 0) || self.full() || self.load() + units > MAX
+        {
             return None;
         }
-        let slot = self.busy[..self.limit].iter().position(|b| !*b)?;
-        self.busy[slot] = true;
+        let slot = self.busy[..self.limit].iter().position(|&n| n == 0)?;
+        self.busy[slot] = units;
         Some(slot)
     }
 }
@@ -85,7 +95,6 @@ pub(super) struct Slots {
 pub(super) struct Permit<'a> {
     pool: &'a Slots,
     pub slot: usize,
-    alone: bool,
 }
 
 impl Slots {
@@ -96,6 +105,7 @@ impl Slots {
         headroom: impl Fn() -> Option<u64>,
     ) -> Permit<'_> {
         let alone = exclusive(words, large_limit, &headroom);
+        let units = if alone { MAX } else { charge(words) };
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.waiting_exclusive += usize::from(alone);
         loop {
@@ -105,13 +115,9 @@ impl Slots {
             if large_limit > 2 && !state.full() {
                 state.limit = state.limit.min(ceiling(large_limit, headroom()));
             }
-            if let Some(slot) = state.reserve(alone) {
+            if let Some(slot) = state.reserve(units) {
                 state.waiting_exclusive -= usize::from(alone);
-                return Permit {
-                    pool: self,
-                    slot,
-                    alone,
-                };
+                return Permit { pool: self, slot };
             }
             state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
         }
@@ -119,6 +125,10 @@ impl Slots {
 
     pub fn full(&self) -> bool {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).full()
+    }
+
+    pub fn load(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).load()
     }
 
     pub fn limit(&self) -> usize {
@@ -142,11 +152,7 @@ impl Slots {
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
         let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
-        if self.alone {
-            state.busy.fill(false);
-        } else {
-            state.busy[self.slot] = false;
-        }
+        state.busy[self.slot] = 0;
         self.pool.ready.notify_all();
     }
 }
@@ -154,6 +160,40 @@ impl Drop for Permit<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_modules_reserve_capacity_before_the_memory_peak() {
+        let mut state = State {
+            limit: MAX,
+            ..State::default()
+        };
+        assert_eq!(state.reserve(charge(1_193_304)), Some(0));
+        assert_eq!(state.reserve(charge(1_207_266)), Some(1));
+        assert_eq!(state.reserve(charge(1_196_946)), None);
+        assert!(state.full());
+        state.busy[0] = 0;
+        assert_eq!(state.reserve(charge(987_000)), Some(0));
+        assert_eq!(state.reserve(charge(1_196_946)), None);
+        assert_eq!(state.reserve(charge(800_000)), Some(2));
+        assert_eq!(state.reserve(charge(700_000)), Some(3));
+        assert!(state.full());
+    }
+
+    #[test]
+    fn a_giant_stage_gets_an_empty_pool_and_returns_all_capacity() {
+        let slots = Slots::default();
+        slots.set_limit(MAX);
+        let free = || Some(52 << 30);
+        for width in [1, 2, MAX] {
+            assert!(exclusive(1_285_061, width, free));
+            let permit = slots.acquire(1_285_061, width, free);
+            slots.set_limit(4);
+            assert_eq!(slots.load(), MAX);
+            assert!(slots.full());
+            drop(permit);
+            assert_eq!(slots.load(), 0);
+        }
+    }
 
     #[test]
     fn auto_grows_only_with_demand_and_completed_imports() {
@@ -236,14 +276,14 @@ mod tests {
             ..State::default()
         };
         for i in 0..8 {
-            assert_eq!(state.reserve(false), Some(i));
+            assert_eq!(state.reserve(1), Some(i));
         }
-        assert_eq!(state.reserve(false), None);
+        assert_eq!(state.reserve(1), None);
         state.limit = 2;
-        state.busy[..6].fill(false);
-        assert_eq!(state.reserve(false), None);
-        state.busy[7] = false;
-        assert_eq!(state.reserve(false), Some(0));
+        state.busy[..6].fill(0);
+        assert_eq!(state.reserve(1), None);
+        state.busy[7] = 0;
+        assert_eq!(state.reserve(1), Some(0));
         assert!(state.full());
     }
 
@@ -304,11 +344,11 @@ mod tests {
     #[test]
     fn a_waiting_exclusive_stage_cannot_be_starved_by_more_small_ones() {
         let mut state = State::default();
-        let first = state.reserve(false).unwrap();
+        let first = state.reserve(1).unwrap();
         state.waiting_exclusive = 1;
-        assert!(state.reserve(true).is_none());
-        assert!(state.reserve(false).is_none());
-        state.busy[first] = false;
-        assert_eq!(state.reserve(true), Some(0));
+        assert!(state.reserve(MAX).is_none());
+        assert!(state.reserve(1).is_none());
+        state.busy[first] = 0;
+        assert_eq!(state.reserve(MAX), Some(0));
     }
 }

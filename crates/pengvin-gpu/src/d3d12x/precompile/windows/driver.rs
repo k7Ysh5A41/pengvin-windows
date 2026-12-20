@@ -191,11 +191,17 @@ pub(super) fn cpu_time() -> Duration {
 
 pub(super) fn stats() -> String {
     let processes = PROCESSES.lock().unwrap_or_else(|e| e.into_inner());
+    let memory = super::super::windows_memory();
+    let mib = |n: Option<u64>| n.map_or_else(|| "unknown".into(), |n| (n >> 20).to_string());
     let mut text = format!(
-        "helpers={} limit={} headroom_mib={} imported={} driver_queue={} large_overlaps={}",
+        "helpers={} limit={} units={}/{} headroom_mib={} ram_mib={} commit_mib={} imported={} driver_queue={} large_overlaps={}",
         processes.len(),
         SLOTS.limit(),
-        headroom().map_or_else(|| "unknown".into(), |n| (n >> 20).to_string()),
+        SLOTS.load(),
+        amd::MAX,
+        mib(memory.map(|(ram, commit)| ram.min(commit))),
+        mib(memory.map(|(ram, _)| ram)),
+        mib(memory.map(|(_, commit)| commit)),
         imported(),
         QUEUED.load(Ordering::Relaxed),
         OVERLAPS.load(Ordering::Relaxed)
@@ -369,6 +375,11 @@ fn exchange(
     desc: &ShaderObjectDesc,
     words: &[u32],
 ) -> io::Result<Vec<u8>> {
+    // Very large stages get a clean driver instance and the entire pool.
+    // Do not retry a failed driver call, even when it ran in isolation.
+    if words.len() >= amd::EXTRA_LARGE {
+        drop(pipe.take());
+    }
     if pipe.is_none() {
         *pipe = Some(Pipe::start(device, expected)?);
     }
@@ -433,6 +444,13 @@ pub(in crate::d3d12x) fn compile(
         match result {
             Ok(made) => {
                 IMPORTS.fetch_add(1, Ordering::Relaxed);
+                if words.len() >= amd::EXTRA_LARGE {
+                    eprintln!(
+                        "Windows AMD isolated import OK words={} key={}",
+                        words.len(),
+                        super::super::hex(key)
+                    );
+                }
                 Ok(Some(made))
             }
             Err(error) => {
@@ -493,12 +511,27 @@ pub fn serve() -> io::Result<()> {
         let subgroup = read_word(&mut rx)?;
         let data = read_block(&mut rx, len as usize)?;
         let binary = if let Some(compiler) = &compiler {
-            let words: Vec<_> = data
+            let mut words: Vec<_> = data
                 .as_chunks::<4>()
                 .0
                 .iter()
                 .map(|b| u32::from_le_bytes(*b))
                 .collect();
+            drop(data);
+            // Only a real AMD driver cache miss reaches this worker. Keep
+            // the original module and its keys intact in the parent.
+            if stage == crate::vk::ffi::VK_SHADER_STAGE_COMPUTE_BIT && words.len() >= 768 * 1024 {
+                let start = Instant::now();
+                let original = words.len();
+                let loops = pengvin_shader::spirv::compact_compute(&mut words);
+                eprintln!(
+                    "Windows AMD compute pid={} words={original} submitted={} dont_unroll={loops} isolated={} prepare_ms={}",
+                    std::process::id(),
+                    words.len(),
+                    original >= amd::EXTRA_LARGE,
+                    start.elapsed().as_millis()
+                );
+            }
             match compiler.compile(&ShaderObjectDesc {
                 stage,
                 next_stage,
@@ -614,6 +647,19 @@ pub(super) fn check() -> io::Result<()> {
         }
     }
     let width = SLOTS.limit();
+    if mode == Mode::Auto {
+        let first = SLOTS.acquire(1_193_304, max_large, || free);
+        let second = SLOTS.acquire(1_207_266, max_large, || free);
+        if !SLOTS.full() || SLOTS.load() != amd::MAX {
+            return Err(io::Error::other("large stage admission exceeded budget"));
+        }
+        drop((first, second));
+        let isolated = SLOTS.acquire(1_285_061, max_large, || free);
+        if !SLOTS.full() {
+            return Err(io::Error::other("giant stage was not isolated"));
+        }
+        drop(isolated);
+    }
     eprintln!(
         "Windows shader test: large_mode={} initial={initial} tested={width}",
         mode.name()
