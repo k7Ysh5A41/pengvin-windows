@@ -68,6 +68,13 @@ fn memory() -> Result<()> {
     let released = mem::release(base);
     test?;
     released.map_err(|e| anyhow!("release: {e}"))?;
+
+    let stub = mem::near(0x140000000..0x140000040, 31).context("near image allocation")?;
+    let sealed = mem::seal(stub, 31);
+    let access = mem::query(stub.as_ptr() as usize).map(|row| row.access);
+    mem::unmap_near(stub);
+    sealed.context("near image page protection")?;
+    ensure!(access == Some(Access::ReadExecute), "unexpected near image protection");
     Ok(())
 }
 
@@ -117,12 +124,47 @@ fn section_views() -> Result<()> {
             mem::unmap(alias, K64).map_err(|e| anyhow!("unmap alias: {e}"))?;
             ensure!(mem::shown_bytes(store) == 0, "alias still counted after unmap");
         }
+        // Same reservation type as XMem and the renderer. Exercise both a
+        // partial last grain (3 MiB in 4 MiB) and an exact two-grain remap.
+        use pengvin_win32::winmem;
+        let kind = winmem::pool_reservation_type(winmem::MEM_RESERVE | winmem::MEM_COMMIT);
+        // SAFETY: a fresh title reservation, never exposed outside this probe.
+        let span = unsafe { winmem::VirtualAlloc(std::ptr::null(), BYTES, kind, winmem::PAGE_READWRITE) };
+        ensure!(!span.is_null(), "graphics reservation failed");
+        let base = span as usize;
+        let invalid = mem::store(mem::Pages { window: false, ..pages(BYTES as u64) })
+            .map_err(|e| anyhow!("rollback setup: {e}"))?;
+        let refused = mem::map(base, BYTES, invalid, 0, Access::ReadWrite).is_err();
+        mem::close(invalid).map_err(|e| anyhow!("rollback close: {e}"))?;
+        ensure!(refused && !mem::readable(base, K64), "partial mapping survived a failed second view");
+        for n in [GRAIN + GRAIN / 2, BYTES] {
+            mem::map_unpublished(base, n, store, 0, Access::ReadWrite)
+                .map_err(|e| anyhow!("graphics mapping {n:#x}: {e}"))?;
+            mem::publish(base, n).map_err(|e| anyhow!("graphics publication: {e}"))?;
+            ensure!(mem::readable(base, n) && mem::shown_bytes(store) == n, "incomplete graphics mapping");
+            ensure!(n == BYTES || !mem::readable(base, n + 1), "padding is accessible");
+            for off in [GRAIN - 8, GRAIN, n - 8] {
+                // SAFETY: both views are live, writable, and owned by this single-threaded test.
+                unsafe {
+                    ((base + off) as *mut u64).write_volatile(MARK ^ off as u64);
+                    ensure!(((window + off) as *const u64).read_volatile() == MARK ^ off as u64,
+                        "graphics alias mismatch at {off:#x}");
+                }
+            }
+            mem::unmap(base, n).map_err(|e| anyhow!("graphics unmap: {e}"))?;
+            ensure!(mem::shown_bytes(store) == 0 && !mem::readable(base, K64), "stale graphics alias");
+        }
+        mem::commit(base, BYTES, Access::ReadWrite).map_err(|e| anyhow!("graphics fallback: {e}"))?;
+        ensure!(mem::readable(base, BYTES), "graphics fallback is inaccessible");
+        // SAFETY: all views above have been removed and the reservation is ours.
+        ensure!(unsafe { winmem::VirtualFree(span, 0, winmem::MEM_RELEASE) } != 0, "graphics release failed");
+        eprintln!("Windows graphics reservations / 3 + 4 MiB / rollback OK");
         mem::page_gone(store, 1).map_err(|e| anyhow!("unmap pool grain: {e}"))?;
         ensure!(!mem::readable(window + GRAIN, K64), "unmapped pool grain still readable");
         mem::page_back(store, 1, GRAIN as u64).map_err(|e| anyhow!("remap pool grain: {e}"))?;
         ensure!(mem::readable(window + GRAIN, K64), "remapped pool grain inaccessible");
         // SAFETY: the second view has been restored over the same live section.
-        ensure!(unsafe { ((window + GRAIN) as *const u64).read_volatile() } == !MARK, "remap lost data");
+        ensure!(unsafe { ((window + GRAIN) as *const u64).read_volatile() } == MARK ^ GRAIN as u64, "remap lost data");
         Ok(())
     })();
     if mem::shown_bytes(store) != 0 {

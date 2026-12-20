@@ -196,6 +196,13 @@ pub type PAGE_TYPE = u32;
 pub type UNMAP_VIEW_OF_FILE_FLAGS = u32;
 pub type MEM_EXTENDED_PARAMETER_TYPE = i32;
 
+/// For a fresh range that will immediately receive shared pool views.
+/// On Windows a private commit consumes the entire placeholder, so no
+/// individual 2 MiB view (or shorter last view) can replace its part.
+pub const fn pool_reservation_type(kind: VIRTUAL_ALLOCATION_TYPE) -> VIRTUAL_ALLOCATION_TYPE {
+    if cfg!(windows) { kind & !MEM_COMMIT } else { kind }
+}
+
 pub const MEM_COMMIT: VIRTUAL_ALLOCATION_TYPE = 4096u32;
 pub const MEM_RESERVE: VIRTUAL_ALLOCATION_TYPE = 8192u32;
 pub const MEM_DECOMMIT: VIRTUAL_FREE_TYPE = 16384u32;

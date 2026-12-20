@@ -638,13 +638,14 @@ fn own_leaving(placed: Option<usize>, bytes: usize, card: bool, low: bool, spare
     parameter.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
     let bytes = bytes.next_multiple_of(CELL);
+    let kind = mem::pool_reservation_type(mem::MEM_RESERVE | mem::MEM_COMMIT);
     let at = unsafe {
         match placed {
             Some(at) => mem::VirtualAlloc2(
                 GetCurrentProcess(),
                 at as *mut c_void,
                 bytes,
-                mem::MEM_RESERVE | mem::MEM_COMMIT,
+                kind,
                 mem::PAGE_READWRITE,
                 std::ptr::null_mut(),
                 0,
@@ -653,7 +654,7 @@ fn own_leaving(placed: Option<usize>, bytes: usize, card: bool, low: bool, spare
                 GetCurrentProcess(),
                 std::ptr::null_mut(),
                 bytes,
-                mem::MEM_RESERVE | mem::MEM_COMMIT,
+                kind,
                 mem::PAGE_READWRITE,
                 &mut parameter,
                 1,
@@ -672,6 +673,10 @@ fn own_leaving(placed: Option<usize>, bytes: usize, card: bool, low: bool, spare
         return None;
     };
     if !map_timed(id, 0, bytes, at, READ_WRITE, true, false, false) {
+        #[cfg(windows)]
+        if pengvin_linux::mem::shown_any(at, bytes) {
+            unalias_ours(at, bytes);
+        }
         pool_gone(id);
         unsafe { mem::VirtualFree(at as *mut c_void, 0, mem::MEM_RELEASE) };
         return None;
@@ -1453,7 +1458,13 @@ impl Um {
             pengvin_linux::mem::Access::None
         };
         // The table's shown bit waits for the caller, which publishes once the card's part is staged.
-        pengvin_linux::mem::map_unpublished(at, len, store, offset, access).is_ok()
+        let mapped = pengvin_linux::mem::map_unpublished(at, len, store, offset, access);
+        #[cfg(windows)]
+        if let Err(why) = &mapped {
+            tracing::warn!(at = format_args!("{at:#x}"), bytes = len, offset, ?access, ?why,
+                "Windows: CPU pool view failed before GPU binding");
+        }
+        mapped.is_ok()
     }
 
     fn declare(&self, at: usize, len: usize, protection: u32) -> bool {

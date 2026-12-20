@@ -14,6 +14,7 @@ use pengvin_win32::winmem::{
     MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
     MEMORY_BASIC_INFORMATION, MemExtendedParameterAddressRequirements, PAGE_NOACCESS,
     PAGE_READWRITE, PAGE_WRITECOMBINE, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    pool_reservation_type,
 };
 
 use pengvin_win32::thread::GetCurrentProcess;
@@ -173,7 +174,7 @@ pub(crate) fn virtual_alloc(
             GetCurrentProcess(),
             base,
             size,
-            kind,
+            if backed { pool_reservation_type(kind) } else { kind },
             protect,
             if constrained {
                 &mut parameter
@@ -208,9 +209,9 @@ pub(crate) fn virtual_alloc(
     }
     if !at.is_null() && spanned {
         pengvin_gpu::um::span(at as usize, size);
-        }
-    if !at.is_null() && backed {
-        back(at as usize, asked_size.next_multiple_of(4096), combined);
+    }
+    if !at.is_null() && backed && !back(at as usize, asked_size, combined) {
+        return std::ptr::null_mut();
     }
     if !at.is_null() && placeholder && combined {
         COMBINED
@@ -302,7 +303,39 @@ fn combined_at(at: usize) -> bool {
         .is_some_and(|(&base, &size)| at - base < size)
 }
 
-fn back(at: usize, size: usize, combined: bool) {
+// Only fresh reservations enter here. Keep the guest's size for accounting,
+// but map whole host pages so even a small allocation has a usable alias.
+fn back(at: usize, size: usize, combined: bool) -> bool {
+    let size = size.next_multiple_of(if cfg!(windows) { PAGE } else { 4096 });
+    if back_pool(at, size, combined) {
+        #[cfg(windows)]
+        if size >= 16 * MIB {
+            tracing::info!(at = format_args!("{at:#x}"), bytes = size, "Windows: graphics memory mapped");
+        }
+        return true;
+    }
+    // Keep the original copy path usable if the provider refused a pool.
+    // On Windows the reservation is still inaccessible until committed.
+    #[cfg(windows)]
+    {
+        use pengvin_linux::mem::{self, Access};
+        let reserved = size.next_multiple_of(pengvin_gpu::um::CELL);
+        let committed = if mem::shown_any(at, reserved) {
+            Err(mem::Refused::Stores)
+        } else {
+            mem::commit(at, reserved, Access::ReadWrite)
+        };
+        if let Err(why) = committed {
+            tracing::error!(at = format_args!("{at:#x}"), size, ?why, "Windows: CPU fallback commit failed");
+            pengvin_gpu::um::span_gone(at);
+            release_natively(at);
+            return false;
+        }
+    }
+    true
+}
+
+fn back_pool(at: usize, size: usize, combined: bool) -> bool {
     let Some((id, _)) = pengvin_gpu::um::pool(size as u64, combined, combined, pengvin_gpu::um::Origin::TitleCommitted) else {
         tracing::warn!(
             at = format_args!("{at:#x}"),
@@ -310,7 +343,7 @@ fn back(at: usize, size: usize, combined: bool) {
             "unified memory: no pool for committed graphics memory; copies there as before"
         );
         pengvin_gpu::um::refuse();
-        return;
+        return false;
     };
     pengvin_gpu::mapping_record::asked(
         pengvin_gpu::mapping_record::Kind::Committed,
@@ -323,11 +356,17 @@ fn back(at: usize, size: usize, combined: bool) {
             size,
             "unified memory: committed graphics memory not shown by the driver; copies there as before"
         );
+        // A failed GPU bind can leave a successful CPU mapping behind.
+        #[cfg(windows)]
+        if pengvin_linux::mem::shown_any(at, size) {
+            pengvin_gpu::um::unalias(at, size);
+        }
         pengvin_gpu::um::pool_gone(id);
         pengvin_gpu::um::refuse();
-        return;
+        return false;
     }
     BACKED.lock().unwrap_or_else(|e| e.into_inner()).insert(at, (size, id));
+    true
 }
 
 fn unback(at: usize) {
@@ -1594,11 +1633,13 @@ fn in_unified_window(at: usize, len: usize) -> bool {
 }
 
 fn allocate_unified(size: usize, write_combined: bool) -> *mut c_void {
-    let at = reserve_unified(size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    let at = reserve_unified(size, pool_reservation_type(MEM_RESERVE | MEM_COMMIT), PAGE_READWRITE);
     if !at.is_null() {
         pengvin_gpu::um::span(at as usize, size.next_multiple_of(pengvin_gpu::um::CELL));
         pengvin_gpu::um::asked(at as usize, size, write_combined, false);
-        back(at as usize, size.next_multiple_of(4096), write_combined);
+        if !back(at as usize, size, write_combined) {
+            return std::ptr::null_mut();
+        }
     }
     at
 }

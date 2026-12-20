@@ -481,6 +481,9 @@ pub fn near(range: Range<usize>, len: usize) -> io::Result<NonNull<u8>> {
 }
 
 pub fn seal(at: NonNull<u8>, len: usize) -> io::Result<()> {
+    // Match near's allocation even when the caller supplies the emitted byte count.
+    let len = len.checked_next_multiple_of(PAGE).filter(|&n| n != 0)
+        .ok_or(io::ErrorKind::InvalidInput)?;
     protect(at.as_ptr() as usize, len, Access::ReadExecute)
         .map(|_| ())
         .map_err(|r| io::Error::from_raw_os_error(r.errno()))
@@ -1170,29 +1173,18 @@ impl Table {
         if entry.runs.values().any(|r| r.source.shown()) {
             return Err(Refused::Stores);
         }
+        // A 4 MiB-aligned reservation can end in padding after its last
+        // section view. MEM_RELEASE at the base releases only the first
+        // placeholder, so rejoin the unused tail before giving it back.
+        if entry.uses_placeholder && entry.runs.values().all(|r| r.state == State::Reserved) {
+            join_placeholders(base, entry.end - base)?;
+        }
+        // SAFETY: no live section views remain at this owned allocation.
+        if unsafe { winapi::VirtualFree(base as *mut c_void, 0, winapi::MEM_RELEASE) } == 0 {
+            return Err(Refused::kernel());
+        }
         let entry = self.reservations.remove(&base).unwrap();
         dirty::forget_range(base, entry.end);
-        // Unmap any mapped views inside placeholder reservation before freeing root.
-        if entry.uses_placeholder {
-            for (&s, r) in &entry.runs {
-                if r.source.shown() {
-                    if let Some(unmap2) = winapi::unmap_view_of_file2() {
-                        // SAFETY: unmaps section view inside this reservation.
-                        unsafe {
-                            unmap2(
-                                winapi::GetCurrentProcess(),
-                                s as *mut c_void,
-                                winapi::MEM_PRESERVE_PLACEHOLDER,
-                            );
-                        }
-                    } else {
-                        unsafe { winapi::UnmapViewOfFile(s as *const c_void) };
-                    }
-                }
-            }
-        }
-        // SAFETY: releases the reservation.
-        unsafe { winapi::VirtualFree(base as *mut c_void, 0, winapi::MEM_RELEASE) };
         Ok(Released::Now)
     }
 }
@@ -1322,6 +1314,21 @@ fn preserve_placeholder(at: usize, len: usize) -> Result<(), Refused> {
     let flags = winapi::MEM_RELEASE | winapi::MEM_PRESERVE_PLACEHOLDER;
     if unsafe { winapi::VirtualFree(at as *mut c_void, len, flags) } == 0 {
         return Err(Refused::kernel());
+    }
+    Ok(())
+}
+
+fn join_placeholders(at: usize, len: usize) -> Result<(), Refused> {
+    let first = view_region(at)?;
+    if first.AllocationBase as usize != at || first.RegionSize > len {
+        return Err(Refused::Shape);
+    }
+    if first.RegionSize < len {
+        let flags = winapi::MEM_RELEASE | winapi::MEM_COALESCE_PLACEHOLDERS;
+        // SAFETY: the table owns this entire span and all its views are gone.
+        if unsafe { winapi::VirtualFree(at as *mut c_void, len, flags) } == 0 {
+            return Err(Refused::kernel());
+        }
     }
     Ok(())
 }
@@ -1559,12 +1566,17 @@ fn map_inner(
             views.push((at + done, page, file_offset, n));
             done += n;
         }
+        let fresh = at == base && entry.runs.len() == 1 && entry.runs[&base].state == State::Reserved;
         for (i, &(dst, _, off, n)) in views.iter().enumerate() {
             if let Err(why) = prepare_view(dst, n)
                 .and_then(|()| replace_view(s.pages.fd, dst, off, n, access))
             {
                 for &(made, ..) in &views[..i] {
                     preserve_view(made)?;
+                }
+                if fresh {
+                    // Allow one private commit over the original span on fallback.
+                    join_placeholders(base, entry.end - base)?;
                 }
                 return Err(why);
             }
@@ -1638,7 +1650,12 @@ pub fn unmap(at: usize, len: usize) -> Result<(), Refused> {
                 dst += n;
             }
         }
-        let coalesce = views.len() > 1 && views.iter().map(|v| v.1).sum::<usize>() == len;
+        // Include the unused alignment tail of a fresh graphics allocation.
+        // Future fallback commits or remaps can then cover the entire span.
+        let padded = base == at && entry.end > end
+            && entry.runs.get(&end).is_some_and(|r| r.end == entry.end && r.state == State::Reserved);
+        let coalesce = (views.len() > 1 || padded) && views.iter().map(|v| v.1).sum::<usize>() == len;
+        let span = if padded { entry.end - at } else { len };
         for (dst, n, store, page) in views {
             let s = t.stores.get_mut(&store.0).ok_or(Refused::Gone)?;
             let shown = s.shown.get_mut(page).ok_or(Refused::Shape)?;
@@ -1654,13 +1671,8 @@ pub fn unmap(at: usize, len: usize) -> Result<(), Refused> {
                 published: true,
             });
         }
-        if coalesce {
-            // SAFETY: all views in this range are now adjacent placeholders.
-            // If coalescing fails they remain individually reserved.
-            let flags = winapi::MEM_RELEASE | winapi::MEM_COALESCE_PLACEHOLDERS;
-            if unsafe { winapi::VirtualFree(at as *mut c_void, len, flags) } == 0 {
-                tracing::warn!(error = %Refused::kernel(), "cannot coalesce unmapped section views");
-            }
+        if coalesce && let Err(error) = join_placeholders(at, span) {
+            tracing::warn!(%error, "cannot coalesce unmapped section views");
         }
         STORE_GENERATION.fetch_add(1, Ordering::Release);
         Ok(())
@@ -1755,22 +1767,20 @@ pub(crate) fn title(at: usize, len: usize) -> bool {
 }
 
 pub fn readable(at: usize, len: usize) -> bool {
-    let mut mbi = winapi::MEMORY_BASIC_INFORMATION::default();
-    // SAFETY: valid out-pointer.
-    if unsafe {
-        winapi::VirtualQuery(
-            at as *const c_void,
-            &mut mbi,
-            size_of::<winapi::MEMORY_BASIC_INFORMATION>(),
-        )
-    } == 0
-    {
-        return false;
+    let Some(end) = at.checked_add(len) else { return false };
+    let mut cursor = at;
+    while cursor < end {
+        let Ok(info) = view_region(cursor) else { return false };
+        if info.State != winapi::MEM_COMMIT || info.Protect & (winapi::PAGE_NOACCESS | winapi::PAGE_GUARD) != 0 {
+            return false;
+        }
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if next <= cursor {
+            return false;
+        }
+        cursor = next;
     }
-    mbi.State == winapi::MEM_COMMIT
-        && mbi.Protect != winapi::PAGE_NOACCESS
-        && (mbi.Protect & winapi::PAGE_GUARD) == 0
-        && (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize) >= at.saturating_add(len)
+    true
 }
 
 pub fn shown(at: usize, len: usize) -> bool {
