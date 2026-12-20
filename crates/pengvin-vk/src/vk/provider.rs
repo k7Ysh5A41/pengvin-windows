@@ -170,6 +170,9 @@ impl Provider {
         match self {
             Self::Driver(_) => TitleMemory::Identity,
             Self::Arena(memory) if memory.arena.identity() => TitleMemory::Identity,
+            Self::Arena(memory) if !memory.arena.segments().is_linear() => TitleMemory::Segmented {
+                size: memory.arena.span(),
+            },
             Self::Arena(memory) => TitleMemory::Rebased {
                 base: memory.arena.base(),
                 size: memory.arena.span(),

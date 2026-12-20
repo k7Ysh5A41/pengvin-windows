@@ -2138,6 +2138,7 @@ fn eval_spirv_lane0_traced(words: &[u32], mem: &mut HashMap<u64, u32>) -> BTreeS
 thread_local! {
     /// The size of the title's space in the evaluated module's globals; 0 where a test has none.
     static EVAL_SPACE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static EVAL_SEGMENTS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
     /// The physical loads the evaluator makes, address and bytes, where a test asks for them.
     static EVAL_LOADS: std::cell::RefCell<Option<Vec<(u64, u64)>>> = const { std::cell::RefCell::new(None) };
 }
@@ -2426,8 +2427,12 @@ fn eval_spirv_lane0_traced_with_push(words: &[u32], push: &[u32], mem: &mut Hash
                             .collect()
                     }
                     Ptr::Push(at) => (0..n).map(|k| def(u64::from(push.get(at + k).copied().unwrap_or(0)))).collect(),
-                    // member 1 is the space's size; the arena starts at 0
-                    Ptr::Globals(member) => vec![def(if member == 1 { EVAL_SPACE.get() } else { 0 }); n],
+                    Ptr::Globals(member) => vec![def(match member {
+                        0 => EVAL_SEGMENTS.get().0,
+                        1 => EVAL_SPACE.get(),
+                        2 => EVAL_SEGMENTS.get().1,
+                        _ => 0,
+                    }); n],
                     Ptr::Input => vec![def(0); n],
                 };
                 vals.insert(a[1], loaded);
@@ -5643,7 +5648,7 @@ fn rebased_addresses_reach_every_title_access_through_the_arena() {
         let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
         if stripped {
             assert_spirv_valid(&compiled.as_bytes());
-        } else if addresses == super::Addresses::Rebased {
+        } else if addresses != super::Addresses::Identity {
             assert!(!compiled.uses_raw_desc, "rebased takes no access on the card's own descriptors");
             assert!(find_ext_inst_word_counts(&compiled.words, RADV_RAW_DESC_EXT_NAME).is_empty());
         }
@@ -5666,6 +5671,8 @@ fn rebased_addresses_reach_every_title_access_through_the_arena() {
         let (pointers, rebased) = rebased_pointers(super::Addresses::Rebased, stripped);
         assert!(pointers >= 6, "stripped={stripped}: the six accesses make pointers: {pointers}");
         assert_eq!(rebased, pointers, "stripped={stripped}: every pointer to title memory starts at the arena");
+        let (pointers, entries) = rebased_pointers(super::Addresses::Segmented, stripped);
+        assert!(entries >= 6 && pointers > entries, "expected table lookups and translated memory operations");
         let (_, rebased) = rebased_pointers(super::Addresses::Identity, stripped);
         assert_eq!(rebased, 0, "stripped={stripped}: natively no pointer is rebased");
     }
@@ -6389,6 +6396,52 @@ fn a_global_load_past_the_arena_end_by_its_own_size_reads_the_arenas_first_bytes
         eval_spirv_lane0_with_push(&compiled.words, &[0; 8], &mut mem);
         EVAL_SPACE.set(0);
         assert_eq!(mem[&OUT], want, "{form}");
+    }
+}
+
+#[test]
+fn segmented_global_load_and_store_cross_different_gaps() {
+    const WIDTH: u64 = 1 << 31;
+    const TABLE: u64 = 0x70_0000_0000;
+    let target = Target { descriptors: super::Descriptors::Indexed, addresses: super::Addresses::Segmented, ..Target::default() };
+    let opts = ShaderOptions {
+        stage: ShaderStage::Compute, wave64: false, workgroup_size: [32, 1, 1], target,
+        ..ShaderOptions::default()
+    };
+    let mov = |reg, v| assemble("v_mov_b32", Some(Arg::V(reg)), &[Arg::Lit(v)], Mods::default()).unwrap();
+    let bases = std::array::from_fn::<_, 64, _>(|i| {
+        0x10_0000_0000 + i as u64 * (WIDTH + 0x40000) + (i / 3) as u64 * 65536
+    });
+    for (src, dst) in [(1, 63), (63, 2), (3, 41)] {
+        let from = src as u64 * WIDTH - 8;
+        let to = dst as u64 * WIDTH - 4;
+        let insns = [
+            mov(0, from as u32), mov(1, (from >> 32) as u32),
+            mov(2, to as u32), mov(3, (to >> 32) as u32),
+            vec![0xDC38_8000, 0x047D_0000], // global_load_dwordx4
+            vec![0xDC78_8000, 0x007D_0402], // global_store_dwordx4
+        ];
+        let compiled = translate_gfx10_to_spirv(&program(&insns), &opts).unwrap();
+        assert_spirv_valid(&compiled.as_bytes());
+        let mut mem = HashMap::new();
+        for (i, &base) in bases.iter().enumerate() {
+            let entry = TABLE + 8 * i as u64;
+            mem.insert(entry, base as u32);
+            mem.insert(entry + 4, (base >> 32) as u32);
+        }
+        let addr = |offset: u64| bases[(offset / WIDTH) as usize] + offset % WIDTH;
+        for k in 0..4 {
+            mem.insert(addr(from + 4 * k), 0x12340000 + k as u32);
+        }
+        EVAL_SPACE.set(64 * WIDTH);
+        EVAL_SEGMENTS.set((TABLE, 31));
+        eval_spirv_lane0_with_push(&compiled.words, &[0; 8], &mut mem);
+        EVAL_SEGMENTS.set((0, 0));
+        EVAL_SPACE.set(0);
+        for k in 0..4 {
+            assert_eq!(mem[&addr(to + 4 * k)], 0x12340000 + k as u32);
+        }
+        assert!(!mem.contains_key(&(bases[dst - 1] + WIDTH)));
     }
 }
 

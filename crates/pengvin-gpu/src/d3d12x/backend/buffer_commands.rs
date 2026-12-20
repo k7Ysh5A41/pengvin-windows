@@ -61,16 +61,16 @@ fn record(label: &'static str, f: impl FnOnce(&VkBackend, &Commands) -> Option<(
     crate::d3d12x::report_failure("Unsupported Windows Vulkan buffer range (see launch log)", false);
 }
 
-fn part(vk: &VkBackend, address: u64) -> Option<(VkBuffer, u64, u64)> {
-    let hit = vk.ctx.windows_buffer(address);
+fn part(vk: &VkBackend, address: u64, done: u64) -> Option<(VkBuffer, u64, u64)> {
+    let hit = vk.ctx.windows_buffer_at(address, done);
     if hit.is_none() {
-        tracing::error!("Windows Vulkan has no live buffer at GPU address {address:#x}");
+        tracing::error!("Windows Vulkan has no live buffer at GPU address {address:#x} + {done:#x} logical bytes");
     }
     hit
 }
 
 fn single(vk: &VkBackend, address: u64, len: u64) -> Option<(VkBuffer, u64)> {
-    let (buffer, offset, available) = part(vk, address)?;
+    let (buffer, offset, available) = part(vk, address, 0)?;
     if len > available || len == 0 {
         tracing::error!(address, len, available, "Vulkan operation requires one contiguous buffer");
         return None;
@@ -136,8 +136,8 @@ pub(super) unsafe extern "system" fn cmd_copy_memory(cmd: VkCommandBuffer, info:
             if r.src.size != r.dst.size { return None; }
             let mut done = 0;
             while done < r.src.size {
-                let (src, src_offset, a) = part(vk, r.src.address.checked_add(done)?)?;
-                let (dst, dst_offset, b) = part(vk, r.dst.address.checked_add(done)?)?;
+                let (src, src_offset, a) = part(vk, r.src.address, done)?;
+                let (dst, dst_offset, b) = part(vk, r.dst.address, done)?;
                 let size = (r.src.size - done).min(a).min(b);
                 let copy = VkBufferCopy { src_offset, dst_offset, size };
                 unsafe { (vk.fns.cmd_copy_buffer)(cmd, src, dst, 1, &copy) };
@@ -187,7 +187,7 @@ pub(super) unsafe extern "system" fn cmd_update_memory(cmd: VkCommandBuffer, dst
         if bytes > r.size || bytes % 4 != 0 { return None; }
         let mut done = 0;
         while done < bytes {
-            let (b, off, available) = part(vk, r.address.checked_add(done)?)?;
+            let (b, off, available) = part(vk, r.address, done)?;
             let n = (bytes - done).min(available).min(65536);
             if (off | n) % 4 != 0 { return None; }
             unsafe { (vk.ctx.dev.cmd_update_buffer)(cmd, b, off, n, data.cast::<u8>().add(done as usize).cast()) };
@@ -202,7 +202,7 @@ pub(super) unsafe extern "system" fn cmd_fill_memory(cmd: VkCommandBuffer, dst: 
         let r = unsafe { &*dst };
         let mut done = 0;
         while done < r.size {
-            let (b, off, available) = part(vk, r.address.checked_add(done)?)?;
+            let (b, off, available) = part(vk, r.address, done)?;
             let n = (r.size - done).min(available);
             if (off | n) % 4 != 0 { return None; }
             unsafe { (vk.fns.cmd_fill_buffer)(cmd, b, off, n, value) };

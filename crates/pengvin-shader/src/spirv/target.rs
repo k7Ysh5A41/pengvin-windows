@@ -12,6 +12,8 @@ pub enum Descriptors {
 pub enum Addresses {
     Identity,
     Rebased,
+    /// The globals block points to a table of sparse buffer base addresses.
+    Segmented,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,7 +196,7 @@ impl Target {
     }
 
     pub fn unported(&self) -> Option<&'static str> {
-        if self.addresses == Addresses::Rebased && self.descriptors == Descriptors::Raw {
+        if self.addresses != Addresses::Identity && self.descriptors == Descriptors::Raw {
             // The card reads title addresses in its own descriptor words unrebased; the arena's base and size are in set 0, which only indexed descriptors declare.
             Some("rebased addresses with raw descriptors (#755 U10: rebased takes indexed descriptors)")
         } else {

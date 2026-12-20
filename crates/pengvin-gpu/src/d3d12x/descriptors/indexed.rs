@@ -101,6 +101,7 @@ fn globals(memory: TitleMemory) -> RuntimeGlobals {
     let (arena_gpu_va, space_size) = match memory {
         TitleMemory::Identity => (0, 1 << 37),
         TitleMemory::Rebased { base, size } => (base, size),
+        TitleMemory::Segmented { size } => (0, size),
     };
     RuntimeGlobals {
         arena_gpu_va,
@@ -1711,13 +1712,29 @@ impl Made {
         self.pool = pool(ctx, most)?;
         let set = allocate_set(ctx, self.pool, self.set_layout)?;
 
-        let words = globals(ctx.host().title_memory());
+        let mut words = globals(ctx.host().title_memory());
+        let segments = ctx.title_provider().ok().and_then(|p| p.arena())
+            .map(|a| a.segments()).filter(|s| !s.is_linear());
+        // Share the lifetime of set 0. Only the header is a uniform block,
+        // the trailing array is read via its device address.
+        let header = size_of_val(&words);
+        let table = segments.map_or(&[][..], |s| s.bases());
         let globals = self.globals.insert(ctx.create_shared_buffer(
-            size_of_val(&words) as u64,
+            (header + size_of_val(table)) as u64,
             VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            false,
+            segments.is_some(),
         )?);
+        if let Some(parts) = segments {
+            if globals.device_address == 0 || !globals.device_address.is_multiple_of(8) {
+                return Err(VkError::Unsupported("invalid segment table address".into()));
+            }
+            words.flags = parts.width().trailing_zeros();
+            words.arena_gpu_va = globals.device_address + header as u64;
+            unsafe {
+                std::ptr::copy_nonoverlapping(table.as_ptr(), globals.mapped.add(header).cast(), table.len());
+            }
+        }
         unsafe { globals.mapped.cast::<RuntimeGlobals>().write(words) };
         let buffer = VkDescriptorBufferInfo {
             buffer: globals.buffer,

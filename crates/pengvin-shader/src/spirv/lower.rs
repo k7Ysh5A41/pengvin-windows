@@ -3366,7 +3366,13 @@ impl<'a> LoweringCtx<'a> {
                     // 32-bit length. No load uses the wrapped room of an invalid base.
                     limit64 = self.b.glsl(u64_ty, GLSL_U_MIN, &[limit64, room]);
                     let base_off = self.b.select(u64_ty, in_arena, base_va, zero64);
-                    (self.b.emit_res(OP_I_ADD, u64_ty, &[arena, base_off]), Some(in_arena))
+                    // A CBV may straddle segments. Keep its logical address until each load.
+                    let stored = if self.segmented() {
+                        base_off
+                    } else {
+                        self.b.emit_res(OP_I_ADD, u64_ty, &[arena, base_off])
+                    };
+                    (stored, Some(in_arena))
                 } else {
                     if self.harness.is_some()
                         && let Some((start, end)) = self.harness_window()
@@ -3454,7 +3460,13 @@ impl<'a> LoweringCtx<'a> {
                         let end = self.b.const_u32(imm_aligned + 4 * (k + 1));
                         let valid =
                             self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[end, valid_bytes]);
-                        let at = self.b.select(u64_ty, valid, addr, arena);
+                        let at = if self.segmented() {
+                            let nowhere = self.b.const_u64(0);
+                            let offset = self.b.select(u64_ty, valid, addr, nowhere);
+                            self.arena_address(offset)
+                        } else {
+                            self.b.select(u64_ty, valid, addr, arena)
+                        };
                         let ptr = self.card_ptr(at, u32_ty, tag);
                         let raw = if read_only {
                             self.b.load_aligned(u32_ty, ptr, 4)
@@ -3549,7 +3561,13 @@ impl<'a> LoweringCtx<'a> {
     }
 
     pub(crate) fn load_words(&mut self, addr_u64: u32, count: usize, scalar: bool) -> Vec<u32> {
-        if count < 2 || self.space != super::task::Space::Memory || self.code_space {
+        if count < 2 || self.space != super::task::Space::Memory || self.code_space || self.segmented() {
+            let addr_u64 = if count >= 2 && self.segmented() && self.title_space() && !self.code_space {
+                let bytes = self.b.const_u64(count as u64 * 4);
+                self.arena_offset(addr_u64, bytes).0
+            } else {
+                addr_u64
+            };
             return (0..count)
                 .map(|k| {
                     let at = self.word_address(addr_u64, k);
@@ -3574,7 +3592,13 @@ impl<'a> LoweringCtx<'a> {
     }
 
     pub(crate) fn store_words(&mut self, addr_u64: u32, vals: &[u32]) {
-        if vals.len() < 2 || self.space != super::task::Space::Memory {
+        if vals.len() < 2 || self.space != super::task::Space::Memory || self.segmented() {
+            let addr_u64 = if vals.len() >= 2 && self.segmented() && self.title_space() {
+                let bytes = self.b.const_u64(vals.len() as u64 * 4);
+                self.arena_offset(addr_u64, bytes).0
+            } else {
+                addr_u64
+            };
             for (k, &val) in vals.iter().enumerate() {
                 let at = self.word_address(addr_u64, k);
                 self.phys_store_u32(at, val);
@@ -3811,7 +3835,7 @@ impl<'a> LoweringCtx<'a> {
 
     /// Whether a load of title memory can be made whatever its address: the arena takes any.
     pub(super) fn reads_cannot_fault(&self) -> bool {
-        self.opts.target.addresses == super::Addresses::Rebased
+        self.opts.target.addresses != super::Addresses::Identity
             && self.harness.is_none()
             && self.title_space()
     }

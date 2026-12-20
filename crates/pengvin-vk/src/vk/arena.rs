@@ -1798,6 +1798,7 @@ impl Arena<VkCard> {
             part_size,
             (span / width) as usize,
             sparse_space,
+            cfg!(any(windows, test)) && part_size.is_power_of_two() && origin == 0,
             || {
                 let b = if buffer != VK_NULL_HANDLE {
                     std::mem::replace(&mut buffer, VK_NULL_HANDLE)
@@ -1836,7 +1837,8 @@ impl Arena<VkCard> {
             needs.alignment = needs.alignment.max(req.alignment);
         }
         if segments.handles().len() > 1 {
-            tracing::info!(count=segments.handles().len(), part_size, span, "verified linear sparse buffer segments");
+            tracing::info!(count=segments.handles().len(), part_size, span, linear=segments.is_linear(),
+                "verified sparse buffer addresses");
         }
         let Some(card_memory) = ArenaFacts::card_memory(on.memory, needs.memoryTypeBits) else {
             return give_up(ArenaMissing::CardMemory);
@@ -2946,15 +2948,21 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "hardware: Vulkan sparse buffers with a contiguous 32 MiB device address range"]
+    #[ignore = "hardware: Vulkan sparse buffers and 128 MiB of virtual address space"]
     fn segmented_sparse_round_trip_on_the_card() {
         let ctx = VkContext::global().expect("Vulkan context");
-        let width = 512 << 10;
+        for width in [512 << 10, 2 << 20] {
+            sparse_round_trip(ctx, width);
+        }
+    }
+
+    fn sparse_round_trip(ctx: &VkContext, width: u64) {
         let span = 64 * width;
         let facts = ctx.arena_facts().expect("stock Vulkan driver");
         assert!(facts.max_buffer_size >= width && facts.sparse_address_space >= span);
         let arena = Arena::with_limit(ctx.arena_host().unwrap(), span, width, facts.sparse_address_space)
-            .expect("64 contiguous sparse buffers");
+            .expect("64 sparse buffers");
+        eprintln!("sparse round trip: width={width:#x} linear={}", arena.segments().is_linear());
         let sent = host_buffer(ctx, 63 * 16, SOURCE);
         let back = host_buffer(ctx, 63 * 16, DESTINATION);
         let bytes = pattern(63 * 16, 31);

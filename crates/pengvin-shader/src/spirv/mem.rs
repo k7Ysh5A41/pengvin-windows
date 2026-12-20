@@ -3437,7 +3437,6 @@ impl<'a> LoweringCtx<'a> {
             let from2 = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[b64, from3]);
             let from1 = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[b32, from2]);
             let nowhere = self.b.const_u64(0);
-            let (arena, _) = self.b.arena_and_size();
             let load = |ctx: &mut Self, kept: u32, k: u64, ty: u32, width: u32| {
                 let own = if k == 0 {
                     elem_va
@@ -3446,7 +3445,7 @@ impl<'a> LoweringCtx<'a> {
                     ctx.b.emit_res(OP_I_ADD, u64_ty, &[elem_va, off])
                 };
                 let offset = ctx.b.select(u64_ty, kept, own, nowhere);
-                let at = ctx.b.emit_res(OP_I_ADD, u64_ty, &[arena, offset]);
+                let at = ctx.arena_address(offset);
                 let ptr = ctx.card_ptr(at, ty, width);
                 ctx.memory_load(ty, ptr, width)
             };
@@ -3736,7 +3735,6 @@ impl<'a> LoweringCtx<'a> {
             let elem_bytes32 = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[bits, c3]);
             let elem_bytes64 = self.b.emit_res(OP_U_CONVERT, u64_ty, &[elem_bytes32]);
             let (elem_off, _) = self.arena_offset(elem_va, elem_bytes64);
-            let (arena, _) = self.b.arena_and_size();
             let nowhere = self.b.const_u64(0);
             let c8 = self.b.const_u32(8);
             let c16 = self.b.const_u32(16);
@@ -3747,7 +3745,7 @@ impl<'a> LoweringCtx<'a> {
             let u16_ty = self.b.ty_u16();
             let load_at = |ctx: &mut Self, kept: u32, own: u32, ty: u32, width: u32| {
                 let off = ctx.b.select(u64_ty, kept, own, nowhere);
-                let at = ctx.b.emit_res(OP_I_ADD, u64_ty, &[arena, off]);
+                let at = ctx.arena_address(off);
                 let ptr = ctx.card_ptr(at, ty, width);
                 ctx.memory_load(ty, ptr, width)
             };

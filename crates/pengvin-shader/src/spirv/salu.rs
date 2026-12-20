@@ -1246,7 +1246,7 @@ impl<'a> LoweringCtx<'a> {
         let zero = self.b.const_u32(0);
         let zero64 = self.b.const_u64(0);
         let dword = self.b.const_u64(4);
-        let (arena, arena_size) = self.b.arena_and_size();
+        let (_, arena_size) = self.b.arena_and_size();
         let last_base = self.b.emit_res(OP_I_SUB, u64_ty, &[arena_size, dword]);
         let in_arena = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[base_va, last_base]);
         let room = self.b.emit_res(OP_I_SUB, u64_ty, &[arena_size, base_va]);
@@ -1267,7 +1267,7 @@ impl<'a> LoweringCtx<'a> {
             let valid = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[end, valid_limit]);
             let off_from_arena = self.b.emit_res(OP_I_ADD, u64_ty, &[base_off, off]);
             let clamped_off = self.b.select(u64_ty, valid, off_from_arena, base_off);
-            let at = self.b.emit_res(OP_I_ADD, u64_ty, &[arena, clamped_off]);
+            let at = self.arena_address(clamped_off);
             let ptr = self.card_ptr(at, u32_ty, tag);
             let raw = if read_only {
                 self.b.load_aligned(u32_ty, ptr, 4)

@@ -1,11 +1,12 @@
-//! The shader ABI adds one base to each title address. Separate sparse buffers
-//! can be used only when the actual addresses form a single linear interval.
-//! No arithmetic on handles and no assumption about driver allocation order.
+//! Logical title offsets run back-to-back. The corresponding sparse Vulkan
+//! buffers can have arbitrary gaps in the device address space.
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct Segments {
     handles: Arc<[u64]>,
+    bases: Arc<[u64]>,
+    linear: bool,
     width: u64,
 }
 
@@ -32,6 +33,7 @@ pub(super) fn reserve(
     width: u64,
     needed: usize,
     sparse_space: u64,
+    allow_table: bool,
     mut create: impl FnMut() -> Result<(u64, u64), super::host::ArenaMissing>,
     destroy: impl Fn(u64),
 ) -> Result<(u64, Segments), super::host::ArenaMissing> {
@@ -52,7 +54,13 @@ pub(super) fn reserve(
     let mut parts = Vec::with_capacity(needed);
     let result = (|| {
         loop {
-            let (address, handle) = create()?;
+            let (address, handle) = match create() {
+                Ok(p) => p,
+                // Extra buffers are only an optimization. Keep the checked
+                // range if the driver refuses a speculative allocation.
+                Err(_) if allow_table && parts.len() >= needed => break,
+                Err(e) => return Err(e),
+            };
             parts.push((address, handle));
             if address == 0 || address % 16 != 0 || address.checked_add(width).is_none() || handle == 0 {
                 return Err(invalid);
@@ -90,11 +98,17 @@ pub(super) fn reserve(
             // Uniform padding between every pair is not a stray allocation.
             // Stop if even a perfect continuation could not fill the run.
             if best.len() == 1 || budget.saturating_sub(parts.len()) < needed - best.len() {
+                if allow_table {
+                    break;
+                }
                 return Err(ArenaMissing::Fragmented {
                     width, needed, allocated: parts.len(), longest: best.len(), spacing: gap.unwrap_or(0),
                 });
             }
         }
+        let layout = Segments::from_buffers(width, &mut parts[..needed]).ok_or(invalid)?;
+        drop(parts.drain(..needed));
+        Ok((layout.bases[0], layout))
     })();
     for (_, handle) in parts {
         destroy(handle);
@@ -104,18 +118,56 @@ pub(super) fn reserve(
 
 impl Segments {
     pub fn linear(width: u64, buffers: &mut [(u64, u64)]) -> Option<Self> {
-        buffers.sort_unstable_by_key(|&(address, _)| address);
-        let base = buffers.first()?.0;
-        if width == 0 || base == 0 || base % 16 != 0 {
+        Self::from_buffers(width, buffers).filter(Self::is_linear)
+    }
+
+    pub fn from_buffers(width: u64, buffers: &mut [(u64, u64)]) -> Option<Self> {
+        if width == 0 || buffers.is_empty() {
             return None;
         }
-        for (i, &(address, handle)) in buffers.iter().enumerate() {
-            if handle == 0 || address != base.checked_add(width.checked_mul(i as u64)?)? {
+        buffers.sort_unstable_by_key(|p| p.0);
+        let mut end = 0;
+        let mut linear = true;
+        for &(address, handle) in buffers.iter() {
+            if handle == 0 || address == 0 || address % 16 != 0 || address < end {
                 return None;
             }
+            linear &= end == 0 || end == address;
+            end = address.checked_add(width)?;
         }
-        base.checked_add(width.checked_mul(buffers.len() as u64)?)?;
-        Some(Self { width, handles: buffers.iter().map(|&(_, h)| h).collect() })
+        Some(Self {
+            width, linear,
+            bases: buffers.iter().map(|p| p.0).collect(),
+            handles: buffers.iter().map(|p| p.1).collect(),
+        })
+    }
+
+    pub fn is_linear(&self) -> bool {
+        self.linear
+    }
+
+    pub fn bases(&self) -> &[u64] {
+        &self.bases
+    }
+
+    pub fn width(&self) -> u64 {
+        self.width
+    }
+
+    pub fn gpu_address(&self, offset: u64) -> Option<u64> {
+        let base = self.bases.get((offset / self.width) as usize)?;
+        Some(base + offset % self.width)
+    }
+
+    /// Inverse of gpu_address. A staging allocation may live in a gap.
+    pub fn offset(&self, address: u64) -> Option<u64> {
+        if self.linear {
+            let off = address.checked_sub(self.bases[0])?;
+            return (off < self.width * self.bases.len() as u64).then_some(off);
+        }
+        let i = self.bases.partition_point(|&base| base <= address).checked_sub(1)?;
+        let local = address - self.bases[i];
+        (local < self.width).then(|| i as u64 * self.width + local)
     }
 
     pub fn handles(&self) -> &[u64] {
@@ -180,7 +232,7 @@ mod tests {
             let freed = RefCell::new(Vec::new());
             let mut first = Some((step, 1));
             let (base, parts) = reserve(
-                step, 64, 65 * step,
+                step, 64, 65 * step, false,
                 || Ok(first.take().or_else(|| offered.next()).unwrap()),
                 |h| freed.borrow_mut().push(h),
             ).unwrap();
@@ -205,7 +257,7 @@ mod tests {
             let freed = RefCell::new(Vec::new());
             let mut source = addresses.into_iter().enumerate();
             let error = reserve(
-                GB, 4, budget * GB,
+                GB, 4, budget * GB, false,
                 || source.next().map(|(i, a)| (a * GB, i as u64 + 1)).ok_or(ArenaMissing::CardMemory),
                 |h| freed.borrow_mut().push(h),
             ).unwrap_err();
@@ -223,6 +275,45 @@ mod tests {
     fn rejects_gaps_and_overlaps() {
         for second in [GB, 2*GB - 65536, 2*GB + 65536] {
             assert!(Segments::linear(GB, &mut [(GB, 1), (second, 2)]).is_none());
+        }
+    }
+
+    #[test]
+    fn radeon_segment_table_skips_variable_gaps_and_frees_spares() {
+        use std::cell::RefCell;
+        let w = 2 * GB;
+        let mut next = 0u64;
+        let freed = RefCell::new(Vec::new());
+        let (_, parts) = reserve(w, 64, 128 * w, true, || {
+            let i = next;
+            next += 1;
+            // First spacing from WinCheck, one adjacent pair, other gaps vary.
+            let gap = i.saturating_sub(1u64) * 65536 + if i > 0 { 262144 } else { 0 }
+                - if i >= 4 { 65536 } else { 0 };
+            Ok(((i + 1) * w + gap, 1 + i))
+        }, |h| freed.borrow_mut().push(h)).unwrap();
+        assert!(!parts.is_linear());
+        assert_eq!(parts.bases()[1] - parts.bases()[0], 0x80040000);
+        assert_eq!(*freed.borrow(), [65, 66, 67]);
+        for i in 0..64 {
+            for k in [0, 1, w - 1] {
+                let off = i * w + k;
+                let addr = parts.gpu_address(off).unwrap();
+                assert_eq!(parts.offset(addr), Some(off));
+                assert_eq!(parts.at(off), Some((i + 1, k, w - k)));
+            }
+        }
+        assert_eq!(parts.gpu_address(64 * w), None);
+        assert_eq!(parts.offset(2 * w), None);
+        assert_eq!(parts.offset(u64::MAX), None);
+        assert_eq!(parts.offset(0), None);
+        assert_eq!(parts.at(parts.offset(2 * w - 4).unwrap() + 4), Some((2, 0, w)));
+    }
+
+    #[test]
+    fn table_still_rejects_invalid_addresses() {
+        for pair in [(0, 2), (GB + 16, 2), (2 * GB + 1, 2), (2 * GB, 0), (u64::MAX - 15, 2)] {
+            assert!(Segments::from_buffers(GB, &mut [(GB, 1), pair]).is_none());
         }
     }
 }

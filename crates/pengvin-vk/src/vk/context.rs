@@ -1783,6 +1783,14 @@ impl VkContext {
             }
         });
 
+        // Native range commands cannot traverse holes between buffers.
+        #[cfg(windows)]
+        if let Some(arena) = title_provider.as_ref().ok().and_then(Provider::arena)
+            && !arena.segments().is_linear()
+        {
+            exts.device_address_commands = false;
+        }
+
         pengvin_probe::context("card", &device_name);
         pengvin_probe::context(
             "driver version",
@@ -2281,15 +2289,21 @@ impl VkContext {
     /// bounds the number of bytes usable in one VkBuffer command.
     #[cfg(windows)]
     pub fn windows_buffer(&self, address: u64) -> Option<(VkBuffer, u64, u64)> {
+        self.windows_buffer_at(address, 0)
+    }
+
+    /// Advance in logical bytes from the original allocation, never through
+    /// padding between device addresses or into another staging allocation.
+    #[cfg(windows)]
+    pub fn windows_buffer_at(&self, address: u64, done: u64) -> Option<(VkBuffer, u64, u64)> {
         if let Some(arena) = self.title_provider().ok().and_then(Provider::arena)
-            && let Some(off) = address.checked_sub(arena.base()).and_then(|a| a.checked_sub(arena.origin()))
-            && let Some(part) = arena.segments().at(off)
+            && let Some(off) = arena.segments().offset(address)
         {
-            return Some(part);
+            return arena.segments().at(off.checked_add(done)?);
         }
         let buffers = self.address_buffers.read().unwrap_or_else(|e| e.into_inner());
         let (&base, &(buffer, size)) = buffers.range(..=address).next_back()?;
-        let local = address - base;
+        let local = (address - base).checked_add(done)?;
         (local < size).then(|| (buffer, local, size - local))
     }
 

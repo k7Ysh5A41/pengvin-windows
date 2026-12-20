@@ -5,17 +5,28 @@
 layout(local_size_x = 64) in;
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Source { uvec2 pair; };
 layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Result { uvec4 words; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Table { uint64_t bases[]; };
+// Read the actual game descriptor, including the table uploaded for set 0.
+layout(set = 0, binding = 0, std140) uniform Globals {
+    uint64_t arena;
+    uint64_t size;
+    uint shift;
+} globals;
 layout(push_constant, std430) uniform Probe {
-    uint64_t base;
     uint64_t width;
     uint64_t results;
 } pc;
 
-// Check the same base + title offset calculation as the game's shaders.
-// Each load stays inside one VkBuffer, including at the last segment.
+uint64_t translate(uint64_t offset) {
+    if (globals.shift == 0) return globals.arena + offset;
+    uint index = uint(offset >> globals.shift);
+    return Table(globals.arena).bases[index] + (offset - (uint64_t(index) << globals.shift));
+}
+
 void main() {
     if (gl_LocalInvocationIndex != 0) return;
     uint i = gl_WorkGroupID.x;
-    uint64_t edge = pc.base + (i + 1) * pc.width;
-    Result(pc.results + i * 32).words = uvec4(Source(edge - 8).pair, Source(edge).pair);
+    uint64_t edge = (i + 1) * pc.width;
+    if (edge + 8 > globals.size) return;
+    Result(pc.results + i * 32).words = uvec4(Source(translate(edge - 8)).pair, Source(translate(edge)).pair);
 }

@@ -82,7 +82,7 @@ pub(crate) fn run() -> Result<(), String> {
         eprintln!("GPU fill / update / copy / readback OK");
         if let Some(arena) = arena {
             arena.with_segment_probe(|boundaries| {
-                check_boundaries(vk, &allocation, arena.base(), boundaries)
+                check_boundaries(vk, &allocation, arena.segments(), boundaries)
             })?;
         }
         Ok(())
@@ -100,7 +100,7 @@ fn pattern(i: usize) -> [u32; 4] {
 fn check_boundaries(
     vk: &VkBackend,
     allocation: &crate::vk::VkBufferAlloc,
-    base: u64,
+    parts: &crate::vk::segments::Segments,
     boundaries: &[u64],
 ) -> Result<(), String> {
     const SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/segment_check.raw.spv"));
@@ -109,7 +109,9 @@ fn check_boundaries(
     let staging = allocation.device_address;
     let groups = [boundaries.len() as u32, 1, 1];
     unsafe { allocation.mapped.add(32).cast::<[u32; 3]>().write_unaligned(groups) };
-    eprintln!("Testing {} sparse boundaries, stride={:#x}", boundaries.len(), boundaries[0]);
+    eprintln!("Testing {} sparse boundaries, width={:#x}, shader={:?}",
+        boundaries.len(), parts.width(), vk.ctx.host().shader_target().map(|t| t.addresses));
+    let address = |offset| parts.gpu_address(offset).expect("probe stays inside the arena");
     // The compatibility commands must split a crossing range themselves.
     // A native address command must stay within one buffer.
     let pieces = if vk.fns.buffer_commands.is_some() { 1 } else { 2 };
@@ -117,7 +119,7 @@ fn check_boundaries(
         for (i, &at) in boundaries.iter().enumerate() {
             for part in 0..pieces {
                 let n = 16 / pieces;
-                let dst = range(base + at - 8 + part * n, n);
+                let dst = range(address(at - 8 + part * n), n);
                 unsafe { (vk.fns.cmd_fill_memory)(cmd, &dst, 0, pattern(i)[0]) };
             }
         }
@@ -126,7 +128,7 @@ fn check_boundaries(
             let data = pattern(i);
             for part in 0..pieces {
                 let n = 8 / pieces;
-                let dst = range(base + at - 4 + part * n, n);
+                let dst = range(address(at - 4 + part * n), n);
                 let words = &data[1 + part as usize..];
                 unsafe { (vk.fns.cmd_update_memory)(cmd, &dst, 0, n, words.as_ptr().cast()) };
             }
@@ -136,11 +138,12 @@ fn check_boundaries(
         for (i, &at) in boundaries.iter().enumerate() {
             for part in 0..pieces {
                 let n = 16 / pieces;
-                copy(vk, cmd, base + at - 8 + part * n, staging + 64 + i as u64 * 32 + part * n, n);
+                copy(vk, cmd, address(at - 8 + part * n), staging + 64 + i as u64 * 32 + part * n, n);
             }
         }
         shader.bind(vk, cmd);
-        let push = [base, boundaries[0], staging + 80];
+        vk.descriptors.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);
+        let push = [parts.width(), staging + 80];
         let info = VkDispatchIndirect2Info {
             s_type: VK_STRUCTURE_TYPE_DISPATCH_INDIRECT_2_INFO_KHR,
             p_next: null(),

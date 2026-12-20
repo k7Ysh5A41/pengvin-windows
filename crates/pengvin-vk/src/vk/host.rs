@@ -382,12 +382,13 @@ pub fn choose_provider(
 pub enum TitleMemory {
     Identity,
     Rebased { base: u64, size: u64 },
+    Segmented { size: u64 },
 }
 
 impl TitleMemory {
     pub const fn card_base(self) -> u64 {
         match self {
-            Self::Identity => 0,
+            Self::Identity | Self::Segmented { .. } => 0,
             Self::Rebased { base, .. } => base,
         }
     }
@@ -395,6 +396,7 @@ impl TitleMemory {
     pub const fn holds(self, va: u64, len: u64) -> bool {
         match self {
             Self::Identity => true,
+            Self::Segmented { size } => matches!(va.checked_add(len), Some(end) if end <= size),
             Self::Rebased { base, size } => {
                 base != 0
                     && base.checked_add(size).is_some()
@@ -1393,7 +1395,7 @@ impl Host {
                     .ok_or(Refusal::UnknownGeneration(f.gfx_version))
             }
             Some(f) => Err(Refusal::NoUnifiedMemory(Some(ConsoleFeatures::of(f)))),
-            None if matches!(title_memory, TitleMemory::Rebased { .. }) => Ok(HostGfx::Gfx10_3),
+            None if !matches!(title_memory, TitleMemory::Identity) => Ok(HostGfx::Gfx10_3),
             None => Err(no_arena.map_or(Refusal::NoUnifiedMemory(None), Refusal::NoArena)),
         }
     }
@@ -1411,7 +1413,11 @@ impl Host {
     }
 
     pub fn host_rt_refusal(&self) -> Option<&'static str> {
-        if self.generation() == Some(HostGfx::Gfx10_1) {
+        if matches!(self.title_memory, TitleMemory::Segmented { .. }) {
+            // Hardware AS build inputs take contiguous device addresses. Keep
+            // the title's BVH and let translated shaders walk it via the table.
+            Some("segmented title memory needs the translated BVH walk")
+        } else if self.generation() == Some(HostGfx::Gfx10_1) {
             Some("RDNA 1 uses the title's BVH even when RADV emulates ray queries")
         } else if !self.acceleration_structure {
             Some("the device has no VK_KHR_acceleration_structure")
@@ -1466,7 +1472,14 @@ impl Host {
     }
 
     pub fn supported_targets(&self, native_bvh64: bool) -> Vec<pengvin_shader::Target> {
-        self.target_caps.supported_targets(self.base_target(), native_bvh64)
+        let mut targets = self.target_caps.supported_targets(self.base_target(), native_bvh64);
+        if matches!(self.title_memory, TitleMemory::Segmented { .. }) {
+            targets.retain(|t| t.addresses == pengvin_shader::Addresses::Rebased);
+            for target in &mut targets {
+                target.addresses = pengvin_shader::Addresses::Segmented;
+            }
+        }
+        targets
     }
 }
 
@@ -1827,6 +1840,16 @@ mod tests {
                 Some(pengvin_shader::Target { descriptors: ShaderDescriptors::Indexed, ..portable.base_target() })
             );
         }
+        let mut segmented = host(Facts { unified: None, arena: true, ..patched_radv });
+        segmented.title_memory = TitleMemory::Segmented { size: ARENA };
+        let target = segmented.shader_target().unwrap();
+        assert_eq!(target.addresses, Addresses::Segmented);
+        assert_eq!(target.descriptors, ShaderDescriptors::Indexed);
+        assert_eq!(target.ray_nodes, RayNodes::Lowered);
+        assert!(!segmented.host_rt());
+        assert!(segmented.title_memory.holds(ARENA - 4, 4));
+        assert!(!segmented.title_memory.holds(ARENA - 4, 5));
+        assert!(!segmented.title_memory.holds(u64::MAX, 2));
         assert_eq!(
             seams(Facts { unified: None, arena: true, ..patched_radv }),
             (ShaderDescriptors::Indexed, Addresses::Rebased, Wave64::Native, RayNodes::Lowered)

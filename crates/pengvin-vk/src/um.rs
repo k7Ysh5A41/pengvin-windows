@@ -310,10 +310,14 @@ unsafe impl Sync for Um {}
 /// The card's address of title address 0: [`TitleMemory::card_base`] of the provider, stored once
 /// by `load` before any title memory exists. Zero, its value before then, is identity.
 static CARD_BASE: AtomicU64 = AtomicU64::new(0);
+static CARD_SEGMENTS: OnceLock<crate::vk::segments::Segments> = OnceLock::new();
 
 /// Null stays null, so a zero address keeps meaning "none".
 #[inline]
 pub fn to_gpu_va(va: u64) -> u64 {
+    if let Some(parts) = CARD_SEGMENTS.get() {
+        return if va == 0 { 0 } else { parts.gpu_address(va).unwrap_or(0) };
+    }
     card_address(CARD_BASE.load(Ordering::Relaxed), va)
 }
 
@@ -869,6 +873,9 @@ fn load() -> Result<Um, String> {
         um.addressed = address_buffers(ctx, &windows)
             .map_err(|why| format!("{name}: title addresses are not buffer device addresses: {why}"))?;
         um.identity = (windows, kind);
+    }
+    if let Some(arena) = door.arena().filter(|a| !a.segments().is_linear()) {
+        CARD_SEGMENTS.set(arena.segments().clone()).map_err(|_| "duplicate GPU address table")?;
     }
     CARD_BASE.store(memory.card_base(), Ordering::Relaxed);
     tracing::info!(

@@ -172,8 +172,10 @@ pub fn code_table_key(words: &[u32]) -> u64 {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RuntimeGlobals {
+    /// Linear base, or device pointer to one u64 per sparse segment.
     pub arena_gpu_va: u64,
     pub space_size: u64,
+    /// log2(segment bytes) for Segmented, zero for linear and identity.
     pub flags: u32,
     pub _pad: u32,
     pub code_dir_va: u64,

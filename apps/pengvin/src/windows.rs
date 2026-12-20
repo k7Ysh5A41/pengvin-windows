@@ -120,7 +120,18 @@ pub fn check(cpu_only: bool) -> Result<()> {
         ensure!(pieces == [(1, step - 4, 0, 4), (2, 0, 4, 8)], "invalid copy offsets");
         buffers[37].0 += 65536;
         ensure!(Segments::linear(step, &mut buffers).is_none(), "address gap went undetected");
-        eprintln!("Synthetic 64-buffer address layout / boundary / gap checks OK");
+        for (i, pair) in buffers.iter_mut().enumerate() {
+            pair.0 = step + i as u64 * (step + 0x40000);
+        }
+        let table = Segments::from_buffers(step, &mut buffers).context("padded segment table")?;
+        ensure!(!table.is_linear() && table.offset(2 * step).is_none(), "padding treated as title memory");
+        for i in 1..64 {
+            let off = i * step;
+            let addr = table.gpu_address(off).context("segment start")?;
+            ensure!(table.offset(addr) == Some(off) && table.offset(addr - 1).is_none(),
+                "invalid reverse mapping for segment {i}");
+        }
+        eprintln!("Synthetic 64-buffer linear / segmented / boundary checks OK");
     }
     if cpu_only {
         eprintln!("OK (graphics skipped)");
@@ -147,16 +158,21 @@ pub fn check(cpu_only: bool) -> Result<()> {
     let provider = ctx.title_provider().map_err(|reason| anyhow!("Title memory unavailable: {reason}"))?;
     if let Some(arena) = provider.arena() {
         let count = arena.segments().handles().len();
-        let start = arena.base() + arena.origin();
-        let width = (arena.span() - arena.origin()) / count as u64;
-        eprintln!("  Title memory = {count} buffers, width = {width:#x}, span = {:#x}, start = {start:#x}",
-            arena.span());
+        let parts = arena.segments();
+        let width = parts.width();
+        let gaps = parts.bases().windows(2).filter(|p| p[1] - p[0] > width).count();
+        eprintln!("  Title memory = {count} buffers, width = {width:#x}, span = {:#x}, gaps = {gaps}, mode = {:?}",
+            arena.span(), provider.title_memory());
         for (index, &buffer) in arena.segments().handles().iter().enumerate() {
-            let first = start + index as u64 * width;
+            let first = parts.bases()[index];
             let last = first + (width - 1);
             ensure!(ctx.windows_buffer(first) == Some((buffer, 0, width))
                     && ctx.windows_buffer(last) == Some((buffer, width - 1, 1)),
                 "title address translation failed for segment {index} ({first:#x}..={last:#x})");
+            if let Some(&next) = parts.handles().get(index + 1) {
+                ensure!(ctx.windows_buffer_at(last, 1) == Some((next, 0, width)),
+                    "logical advance failed at segment {index}");
+            }
         }
     }
     eprintln!("[4/5] Win32 surface / SDR swapchain / RGB test frame");

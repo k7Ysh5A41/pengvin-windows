@@ -11,6 +11,7 @@ fn supported(t: &Target) -> bool {
     match t.addresses {
         Addresses::Identity => t.native_lanes() && t.turns && t.declares_f32_flush(),
         Addresses::Rebased => t.nvidia_shapes,
+        Addresses::Segmented => false,
     }
 }
 
