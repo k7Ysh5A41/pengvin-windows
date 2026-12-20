@@ -68,7 +68,7 @@ pengvin_core::section! {
         pub cache: Place = Place::new(paths::cache_home()),
         #[title = "Run logs"]
         #[help = "One log per launch."]
-        pub logs: Place = Place::new(paths::state_home().join("runs")),
+        pub logs: Place = Place::new(paths::logs_home()),
         #[title = "Components"]
         #[help = "Patched RADV and AMD FSR files."]
         pub deps: Place = Place::new(paths::data_home().join("deps")),
@@ -1833,6 +1833,8 @@ fn resolve_at(path: PathBuf, may_be_missing: bool, profile: Option<&str>, flags:
     for flag in flags {
         settings.apply(&flag.layer, "", &Source::Flag(flag.name.clone()), &mut origins);
     }
+    #[cfg(windows)]
+    settings.keep_portable_paths();
     if matches!(origins.of("graphics.preset"), Source::Default) {
         settings.graphics.preset = console_preset(settings.title.console);
     }
@@ -1883,6 +1885,29 @@ pub fn console_preset(console: Console) -> pengvin_loader::graphics_settings::Pr
 }
 
 impl Settings {
+    /// A copied configuration may still name the old PC's absolute data
+    /// folders. Keep local overrides, but use local defaults for stale paths.
+    #[cfg(windows)]
+    pub(crate) fn keep_portable_paths(&mut self) {
+        let root = paths::home();
+        let defaults = Paths::default();
+        for (value, fallback) in [
+            (&mut self.paths.saves, defaults.saves),
+            (&mut self.paths.cache, defaults.cache),
+            (&mut self.paths.logs, defaults.logs),
+            (&mut self.paths.deps, defaults.deps),
+        ] {
+            if !value.starts_with(&root) {
+                *value = fallback;
+            }
+        }
+        if let Some(mods) = &mut self.title.mods
+            && !mods.starts_with(&root)
+        {
+            *mods = Place::new(paths::mods());
+        }
+    }
+
     pub(crate) fn apply_gpu_defaults(&mut self, origins: &Origins, card: Option<Card>) {
         use crate::run::driver::AMD;
         use pengvin_gpu::vk::host::MenuFacts;

@@ -71,7 +71,38 @@ fn memory() -> Result<()> {
     Ok(())
 }
 
+fn check_paths() -> Result<()> {
+    use pengvin_core::paths;
+    let root = paths::home();
+    let temp = root.join("temp");
+    ensure!(std::env::current_dir()?.canonicalize()? == root.canonicalize()?, "wrong working directory");
+    ensure!(std::env::temp_dir().canonicalize()? == temp.canonicalize()?, "wrong temporary directory");
+    ensure!(paths::config_file() == root.join("config.toml") && paths::data_home() == root,
+            "configuration or data directory is not portable");
+    ensure!(paths::state_home() == root.join("state") && paths::mods() == root.join("mods"),
+            "state or mods directory is not portable");
+    let mut settings = crate::settings::Settings::default();
+    let defaults = crate::settings::Paths::default();
+    ensure!(defaults.logs == paths::Place::new(root.join("logs"))
+            && defaults.saves == paths::Place::new(root.join("saves"))
+            && defaults.cache == paths::Place::new(root.join("cache"))
+            && defaults.deps == paths::Place::new(root.join("deps")), "unexpected data directories");
+    if let Some(parent) = root.parent() {
+        settings.paths.cache = paths::Place::new(parent.join("old-cache"));
+        settings.paths.logs = paths::Place::new("logs/custom");
+        settings.keep_portable_paths();
+        ensure!(settings.paths.cache == defaults.cache && settings.paths.logs == paths::Place::new(root.join("logs/custom")),
+                "configuration did not stay local");
+    }
+    let probe = tempfile::NamedTempFile::new()?;
+    ensure!(probe.path().parent().context("temp file directory")?.canonicalize()? == temp.canonicalize()?,
+            "temporary file created outside portable root");
+    eprintln!("Portable root  {}", root.display());
+    Ok(())
+}
+
 pub fn check(cpu_only: bool) -> Result<()> {
+    check_paths().context("Windows portable folders")?;
     eprintln!("[1/5] Windows child process / inherited handles");
     round_trip().context("process handoff")?;
     eprintln!("[2/5] Windows title address range / 64 KiB");
@@ -134,9 +165,10 @@ fn game_folder(exe: &Path, arg: Option<PathBuf>) -> Result<PathBuf> {
                 "请拖入 {GAME_EXE} 或它所在的文件夹");
         return Ok(path.parent().context("游戏路径无效")?.to_owned());
     }
-    for dir in exe.ancestors().skip(1).take(2).chain([Path::new(r"C:\PA")]) {
+    let root = exe.parent().context("程序路径无效")?;
+    for dir in [root.to_owned(), root.join("game")] {
         if dir.join(GAME_EXE).is_file() {
-            return Ok(dir.to_owned());
+            return Ok(dir);
         }
     }
     Err(anyhow!("未找到 {GAME_EXE}。请把它拖到 pengvin.exe 上。"))
@@ -145,7 +177,7 @@ fn game_folder(exe: &Path, arg: Option<PathBuf>) -> Result<PathBuf> {
 fn launch(game: Option<PathBuf>) -> Result<ExitStatus> {
     let exe = std::env::current_exe()?;
     let dir = game_folder(&exe, game)?;
-    let logs = pengvin_core::paths::state_home().join("launch");
+    let logs = pengvin_core::paths::logs_home().join("launch");
     std::fs::create_dir_all(&logs).with_context(|| logs.display().to_string())?;
     let log = logs.join(format!("{}-{}.log", crate::run::clock::compact(crate::run::clock::now()), std::process::id()));
     let mut output = File::create_new(&log)?;

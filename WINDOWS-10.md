@@ -4,17 +4,32 @@
 
 ## 直接启动
 
-1. 解压整个测试包。把 `PengVIn-Win10` 文件夹放在游戏目录下，或者直接把自己的 `game_scarlett_master.exe` 拖到 `pengvin.exe` 图标上。
-2. 双击 `pengvin.exe` 时，程序依次查找同目录、上一级目录和 `C:\PA`。如果游戏放在其他位置，请使用拖放。建议单独保留本程序的文件夹。
-3. 窗口会显示启动输出。首次使用跳过集中预编译，按需编译仍可能停顿。程序采用本机 Vulkan 驱动，不执行 Linux 驱动安装。配置文件位于 `%APPDATA%\PengVIn\config.toml`，默认使用顶层配置，启动参数不写回预编译选项。
+1. 解压到一个可写的文件夹。升级时将新包中的同名程序和脚本覆盖到原目录，保留现有的本地数据。
+2. 双击 `pengvin.exe` 时会在程序目录及 `game` 子目录中查找 `game_scarlett_master.exe`。也可把该文件或其所在目录拖到程序图标上。拖放只决定游戏读取位置。
+3. 首次启动跳过集中预编译。按需编译仍可能停顿。系统 Vulkan 驱动由 Windows 提供。
 
-游戏目录需要有 `game_scarlett_master.exe`、`shaders.rpf`、`msvcp140.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`、`libHttpClient.GDK.dll` 和 `Bink2Scarlett.dll`，以及游戏所需的其余数据。这些文件由用户自行提供。
+## 便携目录
+
+程序以 `pengvin.exe` 所在目录为根。快捷方式的起始位置、命令行工作目录和游戏所在盘符都不改变数据位置。下面各项在需要时创建。
+
+| 相对路径 | 内容 |
+| --- | --- |
+| `config.toml` | 主配置 |
+| `saves`、`profiles` | 存档、菜单设置、独立配置档 |
+| `cache`、`temp` | 着色器和进程临时文件 |
+| `logs`、`logs\launch` | 游戏记录、启动和自检日志 |
+| `state` | 运行锁、成就和游玩时间 |
+| `mods`、`deps`、`photos` | 模组、组件和照片 |
+
+新版不会自动读取、移动或删除旧版 AppData 数据。需要沿用时，退出程序后把旧版 `%APPDATA%\PengVIn` 中的 `saves`、`profiles`、`mods`、`deps` 和 `config.toml` 按需复制到程序目录，先备份同名数据。旧版 `%LOCALAPPDATA%\PengVIn` 中的成就文件和 `playtime.json` 可复制到 `state`。缓存可以重建。
+
+配置中的 `paths.saves`、`paths.cache`、`paths.logs`、`paths.deps` 和 `title.mods` 支持程序目录内的自定义子目录。指向外部的旧路径会使用本地默认值。Windows 和显卡驱动自行管理的系统文件不受程序控制。
 
 ## 无需游戏的自检
 
 双击 `Check-Windows.cmd`。测试依次检查子进程参数和管道、低地址内存读写、Vulkan 设备、Win32 窗口及 SDR 画面提交、D3D12X 后端。第 4 步应短暂显示红绿蓝三色。单有 Vulkan 1.3 不保证驱动具备后端需要的全部扩展。自检通过也不能代替游戏实测。
 
-启动和自检日志均在 `%LOCALAPPDATA%\PengVIn\launch`。异常退出时请保留该目录中最新的启动日志和 `WinCheck-*.log`，并记录是否看到三色窗口和游戏首帧。
+启动和自检日志均在 `.\logs\launch`。异常退出时请保留该目录中最新的启动日志和 `WinCheck-*.log`，并记录是否看到三色窗口和游戏首帧。
 
 ## 命令行
 

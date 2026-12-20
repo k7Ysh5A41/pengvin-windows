@@ -242,6 +242,11 @@ fn isolates_its_network() -> bool {
 
 fn main() -> ExitCode {
     #[cfg(windows)]
+    if let Err(error) = pengvin_core::paths::prepare_portable() {
+        eprintln!("无法使用程序目录 {}，请检查写入权限。{error}", pengvin_core::paths::home().display());
+        return ExitCode::FAILURE;
+    }
+    #[cfg(windows)]
     if let Some(status) = windows::desktop_launch() {
         return status;
     }

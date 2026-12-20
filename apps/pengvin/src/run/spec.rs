@@ -95,7 +95,7 @@ fn set_inherit(handle: u64, inherit: bool) -> std::io::Result<()> {
 
 #[cfg(windows)]
 fn memfd(bytes: &[u8]) -> Result<OwnedHandoff, Failure> {
-    let mut file: File = tempfile::tempfile().at("handoff tempfile")?;
+    let mut file: File = tempfile::tempfile_in(pengvin_core::paths::temporary()).at("handoff tempfile")?;
     file.write_all(bytes).at("the handoff")?;
     Ok(file.into())
 }

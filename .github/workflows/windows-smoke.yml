@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/workflows/windows-smoke.yml', 'apps/pengvin/src/windows.rs']
+    paths: ['.github/workflows/windows-smoke.yml', 'apps/pengvin/src/windows.rs', 'crates/pengvin-core/src/paths.rs', 'Check-Windows.cmd']
 
 permissions:
   contents: read
@@ -36,8 +36,17 @@ jobs:
       - name: Test Windows startup, handoff and guest address allocation
         shell: pwsh
         run: |
-          $exe = '.\target\x86_64-pc-windows-gnu\debug\pengvin.exe'
-          & $exe --version
+          $root = Join-Path $env:RUNNER_TEMP 'PengVIn portable 测试'
+          $caller = Join-Path $env:RUNNER_TEMP 'other working directory'
+          New-Item -ItemType Directory -Path $root, $caller | Out-Null
+          Copy-Item '.\target\x86_64-pc-windows-gnu\debug\pengvin.exe', '.\Check-Windows.cmd' -Destination $root
+          Set-Location $caller
+          $env:APPDATA = Join-Path $caller 'roaming'
+          $env:LOCALAPPDATA = Join-Path $caller 'local'
+          & "$root\pengvin.exe" --version
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & $exe win-check --cpu-only
-          exit $LASTEXITCODE
+          & "$root\Check-Windows.cmd" --cpu-only
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Test-Path "$root\logs\launch\WinCheck-*.log")) { throw 'Missing portable log' }
+          if (!(Test-Path "$root\temp")) { throw 'Missing portable temp directory' }
+          if (Get-ChildItem -Force $caller) { throw 'Unexpected data outside portable folder' }
