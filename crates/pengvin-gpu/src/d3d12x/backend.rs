@@ -2793,10 +2793,14 @@ impl VkBackend {
                 };
                 let _permit = waited(|| acquire_compile_permit(self.ctx.host().compile));
                 given_to_the_compiler("stage object");
+                #[cfg(windows)]
+                let _active = super::precompile::windows::active(&super::precompile::windows::DRIVER);
                 in_driver(create)
             }
             ShaderCode::Binary(_) => {
                 let _in_driver = pengvin_probe::span!("driver: a shader is made from a binary");
+                #[cfg(windows)]
+                let _active = super::precompile::windows::active(&super::precompile::windows::BINARY);
                 create()
             }
         };

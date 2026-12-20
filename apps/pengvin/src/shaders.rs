@@ -80,7 +80,7 @@ pub fn step(handoff: StepHandoff, channel: &Channel) -> ExitCode {
             smart,
             died,
         } => {
-            let mut shown: Option<Instant> = None;
+            let mut shown: Option<(Instant, usize)> = None;
             let died = died.map(|code| precompile::Died { code });
             let result = precompile::run(
                 game,
@@ -91,8 +91,12 @@ pub fn step(handoff: StepHandoff, channel: &Channel) -> ExitCode {
                 smart,
                 |n| println!("shaders: {n}"),
                 |p| {
-                    if p.done == p.total || shown.is_none_or(|at| at.elapsed() >= Duration::from_millis(250)) {
-                        shown = Some(Instant::now());
+                    let changed = shown.is_none_or(|(at, last)| {
+                        let delay = if cfg!(windows) { 1000 } else { 250 };
+                        (!cfg!(windows) || last != p.done) && at.elapsed() >= Duration::from_millis(delay)
+                    });
+                    if p.done == p.total || changed {
+                        shown = Some((Instant::now(), p.done));
                         channel.send(&Message::Progress(progress(p)));
                     }
                 },

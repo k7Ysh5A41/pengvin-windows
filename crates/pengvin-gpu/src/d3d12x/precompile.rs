@@ -20,6 +20,10 @@ use crate::vk::host::PrecompileBuckets;
 
 mod graphics;
 pub(super) mod smart;
+#[cfg(windows)]
+pub(super) mod windows;
+#[cfg(windows)]
+pub use windows::check_windows_workers;
 
 const STATE: &str = "precompile.state";
 const POISONED: &str = "precompile-poisoned.txt";
@@ -1719,6 +1723,8 @@ impl<T: Copy> SchedulerState<T> {
 struct Scheduler<T: Copy> {
     state: Mutex<SchedulerState<T>>,
     cv: Condvar,
+    // Mix expensive builds with shorter ones on drivers without a bucket budget.
+    mix: bool,
 }
 
 struct Dispatched<T: Copy> {
@@ -1781,6 +1787,7 @@ impl<T: Copy> Scheduler<T> {
         Self {
             state: Mutex::new(state),
             cv: Condvar::new(),
+            mix: false,
         }
     }
 
@@ -1857,10 +1864,16 @@ impl<T: Copy> Scheduler<T> {
             } else {
                 HeavyRoom::Full
             };
-            let mut pick: Option<(ItemKey, Pick)> = None;
+            // A wave of the largest jobs can leave every worker waiting for
+            // the same driver operation. Prefer the underrepresented class,
+            // but never leave a worker idle when only one class is runnable.
+            let prefer_short = state.in_flight > 0 && state.heavy_in_flight * 2 >= state.in_flight;
+            let mut pick: Option<((bool, ItemKey), Pick)> = None;
             let mut consider = |key: ItemKey, at: Pick| {
-                if pick.is_none_or(|(best, _)| key > best) {
-                    pick = Some((key, at));
+                let short = matches!(at, Pick::Heap(_, 0));
+                let rank = (self.mix && short == prefer_short, key);
+                if pick.is_none_or(|(best, _)| rank > best) {
+                    pick = Some((rank, at));
                 }
             };
             for b in buckets.clone().filter(|&b| fits(b)) {
@@ -1987,7 +2000,7 @@ impl<T: Copy> Scheduler<T> {
                 for mut w in waiters {
                     let bucket = if w.all_warm(&state.warm_stages) {
                         state.small_remaining += usize::from(w.bucket != 0);
-                        if matches!(w.kind, Kind::Heavy(_)) {
+                        if !self.mix && matches!(w.kind, Kind::Heavy(_)) {
                             w.kind = Kind::Unprobed;
                         }
                         0
@@ -3552,10 +3565,7 @@ fn build_prepared(
                 let started = Instant::now();
                 let vk = super::backend::initialized().unwrap();
                 let catalog = vk.object_store.catalog.as_ref().filter(|_| vk.keeps_objects());
-                // A catalog hit has hashes only. On Windows replay the job through
-                // the binary cache so we also capture stage, links and subgroup size.
-                let skip = !cfg!(windows)
-                    && !matches!(ready, Ready::Merged(..) | Ready::Family(..))
+                let skip = !matches!(ready, Ready::Merged(..) | Ready::Family(..))
                     && catalog.is_some_and(|c| c.covered(&key));
                 let (((built, refusal), objects, recovered), inside) = super::backend::time_job(|| {
                     super::object_store::catalog::recording(|| {
@@ -4506,6 +4516,8 @@ pub fn run(
     mut progress: impl FnMut(&Progress),
 ) -> Result<Report, String> {
     let t0 = Instant::now();
+    #[cfg(windows)]
+    let mut meter = windows::Meter::new();
     let initial_workers = workers(memory);
     super::compiler::full_width();
     super::compiler::set_pool_workers(initial_workers);
@@ -4743,7 +4755,16 @@ pub fn run(
     let sizing = span_us("prep.schedule_us");
     let mut sizes = Sizes::new();
     let mut failed_sizing = Vec::new();
-    let (queue, heavy_jobs) = match policy.precompile_buckets {
+    // Use the existing stage-aware scheduler on Windows even for a driver
+    // with no memory buckets. Reuse only the metadata weights, never the
+    // other driver's memory charges or thread caps.
+    let mix = cfg!(windows) && policy.precompile_buckets.is_none() && pool_workers > 1;
+    let buckets = if mix {
+        crate::vk::host::CompilePolicy::bounded().precompile_buckets
+    } else {
+        policy.precompile_buckets
+    };
+    let (queue, heavy_jobs) = match buckets {
         Some(buckets) if sizes_up_front(heavy_permits, policy.precompile_buckets) => {
             let known = std::mem::take(&mut guard.words);
             let source = PrecompileSizes { programs: &programs, guard: &guard, vk };
@@ -4820,15 +4841,23 @@ pub fn run(
                     )
                 })
                 .collect();
-            let queue = WorkQueue::Bucketed(Box::new(Scheduler::new(
+            let mut queue = Scheduler::new(
                 &bucketed_items,
-                buckets.bucket_mb,
+                if mix { [0; 3] } else { buckets.bucket_mb },
                 mem_budget_mb,
                 mem_budget_mb,
                 |(job, _, _)| job_schedule_info(&sched_ctx, job),
-                |(_, _, heavy)| if heavy { Kind::Unprobed } else { Kind::Light },
-            )));
-            (queue, heavy_jobs)
+                |(_, _, heavy)| match (heavy, mix) {
+                    (false, _) => Kind::Light,
+                    (true, true) => Kind::Heavy(0),
+                    (true, false) => Kind::Unprobed,
+                },
+            );
+            queue.mix = mix;
+            if mix {
+                note(&format!("Windows shader queue: {heavy_jobs} heavy, {} normal, shared stages grouped", total - heavy_jobs));
+            }
+            (WorkQueue::Bucketed(Box::new(queue)), heavy_jobs)
         }
         None => {
             let heavy_jobs = classified
@@ -4899,6 +4928,8 @@ pub fn run(
     let deferred = |shared: &Shared| shared.guard.deferred.lock().unwrap_or_else(|e| e.into_inner()).len();
     let rss_limit_bytes = memory.and_then(|bytes| policy.precompile_rss_checkpoint(bytes));
     shared.adjust_width(pool_workers);
+    #[cfg(windows)]
+    meter.report("plan", 0, &mut note);
     let mut sampled = Instant::now();
     for index in 0..pool_workers {
         let shared = Arc::clone(&shared);
@@ -4911,6 +4942,8 @@ pub fn run(
         }
         let p = snapshot(&shared, total);
         progress(&p);
+        #[cfg(windows)]
+        meter.tick(p.done, &mut note);
         if p.done + deferred(&shared) >= total {
             break;
         }
@@ -4975,6 +5008,8 @@ pub fn run(
             }
             let p = snapshot(shared, total);
             progress(&p);
+            #[cfg(windows)]
+            meter.tick(p.done, &mut note);
             if until(&p) {
                 break;
             }
@@ -6284,6 +6319,50 @@ mod stable_id_tests {
         assert!(matches!(next(), Next::Wait));
         sched.finish(&medium, true);
         sched.finish(&large, true);
+    }
+
+    #[test]
+    fn mixed_queue_uses_all_workers_and_defers_only_conflicting_stages() {
+        let sem = HeavySemaphore::new(16);
+        let items: Vec<_> = (0..33).map(|id| (0, id)).collect();
+        let mut sched = Scheduler::new(
+            &items, [0; 3], 0, 0,
+            |id| JobMeta {
+                weight: 100 - id,
+                bucket: 0,
+                stages: [Some(StageKey::Compute(id.saturating_sub(1), 4, false)), None, None],
+            },
+            |id| if id < 25 { Kind::Heavy(0) } else { Kind::Light },
+        );
+        sched.mix = true;
+        let next = || sched.next(&mut sched.state.lock().unwrap(), &sem);
+        let mut first = Vec::new();
+        for _ in 0..16 {
+            let Next::Item(d) = next() else { panic!("independent work was left idle") };
+            first.push(d);
+        }
+        assert_eq!(first.iter().filter(|d| d.item.kind == Kind::Light).count(), 8);
+        assert_eq!(first[0].item.job, 0);
+        assert!(!first.iter().any(|d| d.item.job == 1));
+        let mut done = HashSet::new();
+        for d in first {
+            assert!(done.insert(d.item.job));
+            sched.finish(&d, true);
+        }
+        let mut second = Vec::new();
+        for _ in 0..16 {
+            let Next::Item(d) = next() else { panic!("heavy-only queue lost parallelism") };
+            second.push(d);
+        }
+        for d in second {
+            assert!(done.insert(d.item.job));
+            sched.finish(&d, true);
+        }
+        let Next::Item(last) = next() else { panic!("last job missing") };
+        assert!(done.insert(last.item.job));
+        sched.finish(&last, true);
+        assert!(matches!(next(), Next::Done));
+        assert_eq!(done.len(), items.len());
     }
 
     #[test]

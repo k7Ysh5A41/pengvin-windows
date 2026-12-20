@@ -447,32 +447,62 @@ fn job_files(dir: &Path, objects: &[Key]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn intact(dir: &Path, files: &[u8]) -> bool {
+fn intact(dir: &Path, files: &[u8], known: impl Fn(&Key) -> bool) -> bool {
     let (records, tail) = files.as_chunks::<56>();
     !records.is_empty()
         && tail.is_empty()
         && records.iter().all(|row| {
-            let path = ObjectStore::entry_path_in(dir, row[..32].try_into().unwrap());
+            let key = row[..32].try_into().unwrap();
+            if !known(key) {
+                return false;
+            }
+            let path = ObjectStore::entry_path_in(dir, key);
             fingerprint(&path).is_some_and(|id| id == row[32..])
         })
 }
 
 impl Catalog {
     pub(in crate::d3d12x) fn covered(&self, key: &Key) -> bool {
-        let cost = self.access(|db| completed(db, &self.root, &self.base, key)).flatten();
-        if let Some(cost) = cost {
-            self.saved_us.fetch_add(cost, Ordering::Relaxed);
+        // Leave the single database connection free while workers check
+        // files and the precompile journal, particularly on Windows.
+        let Some((files, cost)) = self.access(|db| completed(db, &self.root, key)).flatten() else {
+            return false;
+        };
+        #[cfg(windows)]
+        let known = super::super::objects::warm::planned;
+        #[cfg(not(windows))]
+        let known = |_: &Key| true;
+        if !intact(&self.base.join(&self.root), &files, known) {
+            return false;
         }
-        cost.is_some()
+        self.saved_us.fetch_add(cost, Ordering::Relaxed);
+        true
     }
 }
 
-fn completed(db: &Connection, root: &str, base: &Path, key: &Key) -> rusqlite::Result<Option<u64>> {
-    let job: Option<(Vec<u8>, i64)> = db
+fn completed(db: &Connection, root: &str, key: &Key) -> rusqlite::Result<Option<(Vec<u8>, u64)>> {
+    db
         .prepare_cached("SELECT objects,cost FROM jobs WHERE root=? AND key=? AND status=0")?
-        .query_row(params![root, key], |row| Ok((row.get(0)?, row.get(1)?)))
-        .optional()?;
-    Ok(job.and_then(|(files, cost)| intact(&base.join(root), &files).then_some(cost.max(0) as u64)))
+        .query_row(params![root, key], |row| Ok((row.get(0)?, row.get::<_, i64>(1)?.max(0) as u64)))
+        .optional()
+}
+
+#[test]
+fn a_cached_job_needs_every_binary_and_every_warm_input() {
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let keys = [[1; 32], [2; 32]];
+    let paths = keys.map(|key| ObjectStore::entry_path_in(dir, &key));
+    for path in &paths {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"object").unwrap();
+    }
+    let files = job_files(dir, &keys).unwrap();
+    assert!(intact(dir, &files, |_| true));
+    assert!(!intact(dir, &files, |key| *key == keys[0]));
+    std::fs::remove_file(&paths[1]).unwrap();
+    assert!(!intact(dir, &files, |_| true));
+    assert!(!intact(dir, &[], |_| true));
 }
 
 fn shards(dir: &Path) -> Option<Vec<u8>> {
@@ -604,7 +634,10 @@ pub(in crate::d3d12x) fn matches(
             );
         }
         for key in additions(&journal)? {
-            completed(&db, &root, &base, &key).ok()??;
+            let (files, _) = completed(&db, &root, &key).ok()??;
+            if !intact(&base.join(&root), &files, |_| true) {
+                return None;
+            }
         }
         Some(true)
     };

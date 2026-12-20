@@ -268,6 +268,8 @@ impl<T> Slots<T> {
                         break;
                     }
                     Some(Slot::Making) => {
+                        #[cfg(windows)]
+                        let _waiting = super::precompile::windows::active(&super::precompile::windows::WAITING);
                         #[cfg(test)]
                         registry.waits(1);
                         slots = pengvin_core::measurement::instruments::timed(
@@ -506,7 +508,11 @@ fn stage_in(
             *unstored = !vk.object_is_stored(&key);
             return Ok((registry.compiled(shader, None), Made::Binary));
         }
-        let spirv = timed("shader.translate_ns", translate);
+        let spirv = timed("shader.translate_ns", || {
+            #[cfg(windows)]
+            let _active = super::precompile::windows::active(&super::precompile::windows::TRANSLATING);
+            translate()
+        });
         let words = (*spirv).as_ref().map_err(String::clone)?;
         if let Some(catalog) = vk
             .filter(|vk| vk.ctx.host().descriptors() == crate::vk::host::Descriptors::Indexed)

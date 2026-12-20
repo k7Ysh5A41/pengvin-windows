@@ -304,6 +304,10 @@ pub fn pass(
         });
         match last {
             _ if child::stopped() => break Passed::Interrupted,
+            // A closed console can stop the child before our control handler
+            // runs. Retrying this as a driver crash would quarantine good jobs.
+            #[cfg(windows)]
+            _ if ran.exit.code() as u32 == 0xc000_013a => break Passed::Interrupted,
             Some(Message::Finished) => break Passed::Done,
             Some(Message::Failed { why }) => {
                 reporter.note(&format!("shaders: {why}"));

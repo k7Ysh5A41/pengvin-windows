@@ -451,6 +451,8 @@ pub fn check(cpu_only: bool) -> Result<()> {
         eprintln!("Synthetic 64-buffer linear / segmented / boundary checks OK");
     }
     if cpu_only {
+        let workers = pengvin_gpu::d3d12x::precompile::check_windows_workers().map_err(anyhow::Error::msg)?;
+        eprintln!("Windows shader workers / process CPU time OK: {workers} concurrent workers");
         eprintln!("OK (graphics skipped)");
         return Ok(());
     }

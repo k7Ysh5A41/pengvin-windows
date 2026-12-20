@@ -146,8 +146,22 @@ fn read_plan(path: &Path) -> std::io::Result<Vec<StageInput>> {
 pub(in crate::d3d12x) fn begin_plan(root: &Path) -> Result<(), String> {
     let path = root.join(PLAN);
     let known = read_plan(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let noted = Noted { keys: known.iter().map(StageInput::key).collect(), ..Default::default() };
+    let mut noted = Noted { keys: known.iter().map(StageInput::key).collect(), ..Default::default() };
+    // A title run can already have recorded an entire pipeline before the first
+    // full pass. Preserve its inputs even if the title history is later compacted.
+    for input in read_plan(&root.join(FILE)).map_err(|e| format!("{}: {e}", root.display()))? {
+        noted.push(&input);
+    }
     PLANNED.set((path, Mutex::new(noted))).map_err(|_| "duplicate precompile journal".to_owned())
+}
+
+// A catalog hit alone is insufficient: the next process needs all stage
+// descriptors to restore these objects on the selected device.
+#[cfg(windows)]
+pub(in crate::d3d12x) fn planned(key: &[u8; 32]) -> bool {
+    PLANNED.get().is_none_or(|(_, queue)| {
+        queue.lock().unwrap_or_else(|e| e.into_inner()).keys.contains(key)
+    })
 }
 
 #[cfg(windows)]
@@ -157,6 +171,19 @@ pub(in crate::d3d12x) fn save_plan() -> Result<usize, String> {
     append(path, &noted.unwritten).map_err(|e| format!("{}: {e}", path.display()))?;
     noted.unwritten.clear();
     Ok(noted.keys.len())
+}
+
+#[cfg(windows)]
+pub(in crate::d3d12x) fn checkpoint_plan() -> usize {
+    if let Err(why) = save_plan() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(%why, "could not checkpoint shader inputs"));
+    }
+    let cap = retention_limit(true, available());
+    if HELD.len() > cap {
+        HELD.trim(cap, &HashMap::new());
+    }
+    HELD.len()
 }
 
 /// Only the title's process records actual use and history.
@@ -180,15 +207,10 @@ pub(crate) fn asked(input: &StageInput, object: &Arc<StageObject>) {
     }
     #[cfg(windows)]
     if let Some((_, queue)) = PLANNED.get() {
-        let mut noted = queue.lock().unwrap_or_else(|e| e.into_inner());
-        noted.push(input);
-        // Bound loss on a driver crash. The checkpoint and final flush propagate errors.
-        if noted.unwritten.len() == 512 * RECORD {
-            drop(noted);
-            if let Err(why) = save_plan() {
-                tracing::warn!(%why, "could not checkpoint shader inputs");
-            }
-        }
+        queue.lock().unwrap_or_else(|e| e.into_inner()).push(input);
+        // The registry has weak references. Keep the stages shared by several
+        // jobs alive across them, so a hit needs no file read or driver call.
+        drop(HELD.keep(object.clone()));
         return;
     }
     if let Some(noted) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -675,6 +697,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn separate_jobs_can_share_a_compiled_stage_until_the_pass_releases_it() {
+        let registry = Registry::new(Box::new(|_| {}));
+        let driver = Driver::default();
+        let stage = input(1, VK_SHADER_STAGE_COMPUTE_BIT, None);
+        let held = Held::new();
+        for _ in 0..8 {
+            let none = |_: &[u8; 32]| None;
+            super::super::staged(&registry, &driver, &stage, &none, &none, &|| Arc::new(Ok(vec![1])),
+                &|_, object| drop(held.keep(object.clone()))).unwrap();
+        }
+        assert_eq!(driver.compiles.load(Ordering::Relaxed), 1);
+        assert_eq!(held.len(), 1);
+        held.trim(0, &HashMap::new());
+        assert_eq!(registry.len(), 0);
     }
 
     #[test]
