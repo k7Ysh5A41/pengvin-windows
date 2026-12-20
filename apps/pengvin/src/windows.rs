@@ -57,6 +57,7 @@ fn check_startup_waits() -> Result<()> {
         ensure!(start.elapsed() < Duration::from_secs(3), "worker did not reach its event");
         std::thread::sleep(Duration::from_millis(2));
     }
+    ensure!(main_cpu_ms(tid).is_some(), "cannot sample a waiting title thread");
     RELEASE.set();
     ensure!(sync::WaitForSingleObject(handle, 3000) == sync::WAIT_OBJECT_0, "worker never finished");
     ensure!(!wait::standing(Duration::ZERO).iter().any(|w| w.starts_with(&prefix)), "stale wait");
@@ -65,6 +66,27 @@ fn check_startup_waits() -> Result<()> {
     let ok = unsafe { thread::GetExitCodeThread(handle, &mut code) };
     sync::CloseHandle(handle);
     ensure!(ok != 0 && code == 42 && thread::startup_counts() == (1, 0), "worker exit status");
+
+    // An address wait is invisible to the event/semaphore wait table.
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static WORD: AtomicU32 = AtomicU32::new(0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let expected = 0u32;
+        tx.send(thread::GetCurrentThreadId()).unwrap();
+        // SAFETY: the word and its expected value are live through the wait.
+        unsafe { sync::WaitOnAddress(WORD.as_ptr().cast(), (&raw const expected).cast(), 4, 3000) }
+    });
+    let parked = rx.recv_timeout(Duration::from_secs(2))?;
+    let start = std::time::Instant::now();
+    while sync::waiting_address(parked) != Some(WORD.as_ptr() as usize) {
+        ensure!(start.elapsed() < Duration::from_secs(2), "address wait not visible");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    WORD.store(1, Ordering::Release);
+    sync::WakeByAddressSingle(WORD.as_ptr().cast());
+    ensure!(worker.join().ok() == Some(sync::TRUE) && sync::waiting_address(parked).is_none(),
+        "address signal or waiter cleanup failed");
 
     // The first objects are consumable. When the last one isn't ready,
     // returning the earlier signals must not deadlock or lose either.
@@ -101,6 +123,7 @@ fn round_trip() -> Result<()> {
     reader.read_exact(&mut received)?;
     ensure!(received == ACK, "return pipe contents did not match");
     eprintln!("Windows CREATE_SUSPENDED / nested resume / wait-all OK");
+    eprintln!("Windows startup / thread CPU time / address wait OK");
     eprintln!("Windows SEH / thread name / vectored handler / resume / backtrace OK");
     eprintln!("Windows title callers / native stack walk OK");
     eprintln!("Windows host / title TLS slot zero / two threads OK");
@@ -215,9 +238,35 @@ fn section_views() -> Result<()> {
                 feed.written_batch(&mut runs, &mut |_, pages| result = pages);
                 result
             };
+            // Reproduce a worker starting I/O before the first feed scan.
+            // Overlapping writes must both finish before the page is re-armed.
+            let first_io = dirty::open(base, 8);
             let initial = poll();
             ensure!(matches!(&initial, Written::Pages(p) if p.len() == n / mem::PAGE),
                 "graphics feed missed the initial view");
+            let still_writing = dirty::open(base + 8, 8);
+            drop(first_io);
+            dirty::reset(base, mem::PAGE).map_err(|e| anyhow!("reset during I/O: {e}"))?;
+            let one = Written::Pages(vec![base as u64]);
+            ensure!(poll() == one, "feed lost a pending kernel write");
+            let protection = || -> Result<u32> {
+                let mut mbi = winapi::MEMORY_BASIC_INFORMATION::default();
+                // SAFETY: the query only inspects our live view.
+                let got = unsafe { winapi::VirtualQuery(span.cast(), &mut mbi, std::mem::size_of::<winapi::MEMORY_BASIC_INFORMATION>()) };
+                ensure!(got != 0, "query graphics page");
+                Ok(mbi.Protect)
+            };
+            ensure!(protection()? == winapi::PAGE_READWRITE, "feed re-armed a live I/O buffer");
+            // SAFETY: these bytes belong to this test and remain writable through the read.
+            let dst = unsafe { std::slice::from_raw_parts_mut((base + 8) as *mut u8, 2) };
+            File::open(std::env::current_exe()?)?.read_exact(dst)?;
+            ensure!(dst == b"MZ", "kernel read into graphics page failed");
+            drop(still_writing);
+            ensure!(poll() == one && protection()? == winapi::PAGE_READONLY,
+                "feed failed to re-arm after the last writer");
+            // SAFETY: the independent pool view is still mapped to the same file offset.
+            ensure!(unsafe { ((window + 8) as *const u16).read_volatile() } == u16::from_le_bytes(*b"MZ"),
+                "kernel write did not reach the pool");
             ensure!(poll() == Written::Pages(Vec::new()), "graphics feed repeated a clean view");
             for off in [GRAIN - 8, GRAIN, n - 8] {
                 // SAFETY: both views are live, writable, and owned by this single-threaded test.
@@ -285,6 +334,7 @@ fn section_views() -> Result<()> {
         for at in [high, low] {
             mem::release(at).map_err(|e| anyhow!("release sparse watch: {e}"))?;
         }
+        eprintln!("Windows graphics feed / overlapping I/O / ReadFile / re-arm OK");
         eprintln!("Windows graphics feed / sparse scan / partial reset OK");
         eprintln!("Windows graphics reservations / 3 + 4 MiB / rollback OK");
         eprintln!("Windows graphics feed / first upload / write / re-arm / remap OK");
@@ -495,40 +545,68 @@ fn game_folder(exe: &Path, arg: Option<PathBuf>) -> Result<PathBuf> {
     Err(anyhow!("在程序目录、game 子目录和上一级目录均未找到 {GAME_EXE}。也可将游戏文件拖到 pengvin.exe 上。"))
 }
 
-/// Sample slow startup without suspending the game or acquiring renderer locks.
+/// Sample CPU time only for the known game thread. No suspension or context reads.
+fn main_cpu_ms(tid: u32) -> Option<u64> {
+    use pengvin_linux::winapi;
+    use std::os::windows::io::{AsRawHandle, OwnedHandle};
+    const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetThreadTimes(thread: winapi::HANDLE, created: *mut u64, exit: *mut u64,
+            kernel: *mut u64, user: *mut u64) -> i32;
+    }
+    // SAFETY: the ID was recorded at the title entry point.
+    let raw = unsafe { winapi::OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid) };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: OpenThread returned a new owned handle.
+    let thread = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let (mut created, mut exit, mut kernel, mut user) = (0, 0, 0, 0);
+    // SAFETY: each FILETIME output is two consecutive 32-bit words.
+    let ok = unsafe { GetThreadTimes(thread.as_raw_handle(), &mut created, &mut exit, &mut kernel, &mut user) };
+    (ok != 0).then_some((kernel + user) / 10_000)
+}
+
+/// Sample until Play, even if a loading loop keeps presenting new frames.
 pub fn watch_startup() {
     use std::time::Duration;
     let main = pengvin_linux::thread::tid();
     let _ = std::thread::Builder::new().name("startup check".into()).spawn(move || {
         let mut previous = None;
-        let mut last_wait = None;
+        let mut listed = false;
+        let prefix = format!("tid {main} ");
         for seconds in (15..=60).step_by(5) {
             std::thread::sleep(Duration::from_secs(if seconds == 15 { 15 } else { 5 }));
+            let Some(requests) = pengvin_gpu::splash::boot_requests() else { return };
             let frames = pengvin_gpu::frames_begun();
-            if frames >= 120 {
-                return;
-            }
             let presents = pengvin_gpu::presents();
             let faults = pengvin_linux::mem::dirty::faults_taken();
             let feed = pengvin_gpu::vk::feed::windows_progress::snapshot();
-            eprintln!("Windows loading: {seconds} s frames={frames} presents={presents} write_faults={faults} {feed}");
-            let stalled = previous.replace(frames) == Some(frames);
-            if last_wait == Some(frames) || (!stalled && frames != 0) {
+            let storage = pengvin_hle::modules::dstorage::startup_status();
+            let (resumed, parked) = pengvin_win32::thread::startup_counts();
+            let cpu = main_cpu_ms(main).map_or_else(|| "?".into(), |n| n.to_string());
+            eprintln!("Windows loading: {seconds} s frames={frames} presents={presents} write_faults={faults} {feed} requests={requests} {storage} main_tid={main} main_cpu_ms={cpu} resumed={resumed} parked={parked}");
+            let stalled = previous.replace((frames, requests))
+                .is_some_and(|(f, r)| f == frames || r == requests);
+            if !stalled && frames != 0 {
                 continue;
             }
-            last_wait = Some(frames);
             let waits = pengvin_linux::wait::standing(Duration::from_secs(1));
             if frames == 0 && seconds == 15 {
-                let (resumed, parked) = pengvin_win32::thread::startup_counts();
                 eprintln!("游戏尚未开始第一帧，正在记录线程等待状态。程序会继续运行。");
                 eprintln!("Windows startup: 15 s, frame=0 main_tid={main} resumed={resumed} parked={parked} waits={}", waits.len());
             }
-            let prefix = format!("tid {main} ");
+            // List workers only once. A later change of the main wait still matters.
+            if let Some(addr) = pengvin_win32::sync::waiting_address(main) {
+                eprintln!("Windows wait: tid {main} WaitOnAddress {addr:#x}");
+            }
             for (i, line) in waits.iter().enumerate() {
-                if (frames == 0 && i < 16) || line.starts_with(&prefix) {
+                if (!listed && i < 64) || line.starts_with(&prefix) {
                     eprintln!("Windows wait: {line}");
                 }
             }
+            listed = true;
         }
     });
 }
@@ -536,6 +614,9 @@ pub fn watch_startup() {
 // Filter only the Explorer console mirror. The complete launch log stays
 // on disk, including periodic statistics and controller pairing retries.
 fn show_on_console(line: &[u8]) -> bool {
+    if line.starts_with(b"Windows wait: ") || line.starts_with(b"Windows loading: ") {
+        return false;
+    }
     let prefix = pengvin_core::logging::without_codes(&line[..line.len().min(384)]);
     let text = String::from_utf8_lossy(&prefix);
     let Some((_, info)) = text.split_once("INFO ") else { return true };

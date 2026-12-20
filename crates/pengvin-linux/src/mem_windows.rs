@@ -2049,19 +2049,34 @@ pub mod dirty {
         // writable pages, splitting at actual Win32 view boundaries instead
         // of issuing one VirtualProtect for every 64 KiB of a large view.
         fn rearm(&self, pages: &[usize]) -> Result<(), Refusal> {
-            let writable = |page: usize| {
+            if pages.is_empty() {
+                return Ok(());
+            }
+            // A kernel write into a read-only buffer fails without raising
+            // a user-mode fault. While an I/O guard is live, keep reporting
+            // overlapping pages until a drain can see the completed write.
+            let open = OPEN_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+            let can_arm = |page: usize| {
                 let index = (page - self.base) / PAGE;
-                self.writable[index / 64].load(Ordering::Acquire) & (1 << (index % 64)) != 0
+                let bit = 1 << (index % 64);
+                if self.writable[index / 64].load(Ordering::Acquire) & bit == 0 {
+                    return false;
+                }
+                if open.iter().any(|range| range.contains(&page)) {
+                    self.mark(index / 64, bit);
+                    return false;
+                }
+                true
             };
             let mut i = 0;
             while i < pages.len() {
                 let mut at = pages[i];
                 i += 1;
-                if !writable(at) {
+                if !can_arm(at) {
                     continue;
                 }
                 let mut end = at + PAGE;
-                while i < pages.len() && pages[i] == end && writable(end) {
+                while i < pages.len() && pages[i] == end && can_arm(end) {
                     end += PAGE;
                     i += 1;
                 }
@@ -2089,6 +2104,16 @@ pub mod dirty {
         // views. A 64 KiB allocation-granularity block lies within one view.
         fn protect_bits(&self, word: usize, mut bits: u64, protection: u32) -> Result<(), Refusal> {
             bits &= self.writable[word].load(Ordering::Acquire);
+            if bits != 0 && protection == winapi::PAGE_READONLY {
+                // ResetWriteWatch must honour the same I/O guards as a feed drain.
+                let mut pages = [0usize; 64];
+                let count = bits.count_ones() as usize;
+                for page in &mut pages[..count] {
+                    *page = self.base + (word * 64 + bits.trailing_zeros() as usize) * PAGE;
+                    bits &= bits - 1;
+                }
+                return self.rearm(&pages[..count]);
+            }
             while bits != 0 {
                 let bit = bits.trailing_zeros() as usize;
                 let at = self.base + (word * 64 + bit) * PAGE;
@@ -2468,16 +2493,37 @@ pub mod dirty {
         Ok(())
     }
 
-    pub struct Opened {
-        _pages: Range<usize>,
+    // Order: WATCHES, then OPEN_RANGES. Do not hold either across I/O.
+    // Track each writer separately, even when two buffers share a page or
+    // a watch is installed only after the system call has started.
+    static OPEN_RANGES: Mutex<Vec<Range<usize>>> = Mutex::new(Vec::new());
+
+    #[must_use = "hold the guard until the system call has finished writing"]
+    pub struct Opened(Option<Range<usize>>);
+
+    impl Drop for Opened {
+        fn drop(&mut self) {
+            let Some(range) = &self.0 else { return };
+            let mut open = OPEN_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+            let pos = open.iter().position(|r| r == range).expect("registered I/O buffer");
+            open.swap_remove(pos);
+        }
     }
 
     pub fn open(at: usize, len: usize) -> Opened {
         let start = at & !(PAGE - 1);
-        let end = at.saturating_add(len).next_multiple_of(PAGE);
+        let Some(end) = at.checked_add(len).and_then(|n| n.checked_next_multiple_of(PAGE)) else {
+            return Opened(None);
+        };
+        if len == 0 {
+            return Opened(None);
+        }
         let g = WATCHES.lock().unwrap_or_else(|e| e.into_inner());
-        for reg in g.iter() {
-            if reg.write_watch || reg.end <= start || reg.base >= end {
+        OPEN_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push(start..end);
+        let guard = Opened(Some(start..end));
+        let first = g.partition_point(|r| r.end <= start);
+        for reg in g[first..].iter().take_while(|r| r.base < end) {
+            if reg.write_watch {
                 continue;
             }
             let lo = (start.max(reg.base) - reg.base) / PAGE;
@@ -2504,7 +2550,7 @@ pub mod dirty {
                 w_idx += 1;
             }
         }
-        Opened { _pages: start..end }
+        guard
     }
 
     // Table::set_run already marks the new view in the mapping transaction.

@@ -482,9 +482,17 @@ extern "win64" fn status_result(this: Array, index: u32) -> HRESULT {
         .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
 }
 
+#[cfg(windows)]
+static PENDING_POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never reads the result itself.
 extern "win64" fn is_complete(this: Array, index: u32) -> bool {
-    status_result(this, index) != E_PENDING
+    let done = status_result(this, index) != E_PENDING;
+    #[cfg(windows)]
+    if !done {
+        PENDING_POLLS.fetch_add(1, Ordering::Relaxed);
+    }
+    done
 }
 
 static STATUS_VTABLE: Methods<5> = Methods([
@@ -625,8 +633,33 @@ fn simulation_width() -> usize {
     topology.cores_in(&placement.all()).div_ceil(2).clamp(2, WORKERS)
 }
 
+static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
+
+/// Inspect an existing queue without starting workers or waiting for a
+/// submit. A moving presentation counter says nothing about storage progress.
+#[cfg(windows)]
+pub fn startup_status() -> String {
+    let Some(Some(scheduler)) = SCHEDULER.get() else { return "storage=inactive".into() };
+    let Ok(lanes) = scheduler.lanes.try_lock() else { return "storage=busy".into() };
+    let mut held = 0;
+    let mut queued = 0;
+    let mut running = 0;
+    let mut statuses = 0;
+    let mut waiting = 0;
+    for lane in lanes.lanes.values() {
+        held += lane.unsubmitted.len();
+        queued += lane.reads.len();
+        running += lane.running.len();
+        statuses += lane.statuses.len();
+        waiting += usize::from(lane.waiting);
+    }
+    let submitted = lanes.next_seq;
+    drop(lanes);
+    let polls = PENDING_POLLS.load(Ordering::Relaxed);
+    format!("storage_submitted={submitted} held={held} queued={queued} running={running} statuses={statuses} waiting={waiting} pending_polls={polls}")
+}
+
 fn scheduler() -> Option<&'static Scheduler> {
-    static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
     let scheduler = SCHEDULER
         .get_or_init(|| {

@@ -63,6 +63,12 @@ const VERSION_RGB: [u8; 3] = [78, 78, 84];
 const LOGO_RED: [u8; 3] = [0xd0, 0x1b, 0x33];
 /// What the logo (transparent in splash.svg) is drawn on, and the screen around it.
 const LOGO_BACKGROUND: [u8; 3] = [0x11, 0x11, 0x11];
+/// The title can present thousands of frames before showing its first menu.
+#[cfg(windows)]
+pub fn boot_requests() -> Option<u64> {
+    (STATE.load(Ordering::Relaxed) == BOOT).then(|| LOADED_REQUESTS.load(Ordering::Relaxed))
+}
+
 pub fn loaded(bytes: u64) {
     LOADED_BYTES.fetch_add(bytes, Ordering::Relaxed);
     LOADED_REQUESTS.fetch_add(1, Ordering::Relaxed);

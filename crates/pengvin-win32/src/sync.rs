@@ -1837,6 +1837,8 @@ pub unsafe extern "win64" fn InitOnceExecuteOnce(
 const ADDRESS_BUCKETS: usize = 256;
 
 struct AddressWaiter {
+    #[cfg(windows)]
+    tid: u32,
     addr: usize,
     token: Arc<AtomicU32>,
 }
@@ -1858,6 +1860,19 @@ impl AddressBucket {
 
 static ADDRESS_TABLE: [AddressBucket; ADDRESS_BUCKETS] =
     [const { AddressBucket::new() }; ADDRESS_BUCKETS];
+
+/// WaitOnAddress parks outside the object wait table. Inspect only the
+/// registered address, never dereference a waiting thread's buffer.
+#[cfg(windows)]
+pub fn waiting_address(tid: u32) -> Option<usize> {
+    ADDRESS_TABLE.iter().find_map(|bucket| {
+        if bucket.waiters.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let queue = bucket.queue.try_lock().ok()?;
+        queue.iter().find(|w| w.tid == tid).map(|w| w.addr)
+    })
+}
 
 #[inline]
 fn address_bucket(addr: usize) -> &'static AddressBucket {
@@ -1954,6 +1969,8 @@ pub unsafe extern "win64" fn WaitOnAddress(
             return TRUE;
         }
         q.push(AddressWaiter {
+            #[cfg(windows)]
+            tid: crate::thread::GetCurrentThreadId(),
             addr,
             token: Arc::clone(&token),
         });
