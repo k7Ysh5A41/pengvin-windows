@@ -239,6 +239,28 @@ fn section_views() -> Result<()> {
     Ok(())
 }
 
+fn check_game_folder() -> Result<()> {
+    // Use empty markers under portable temp. Never open a real game.
+    let temp = tempfile::tempdir()?;
+    let parent = temp.path().join("Game folder");
+    let root = parent.join("PengVIn-Win10");
+    let subdir = root.join("game");
+    std::fs::create_dir_all(&subdir)?;
+    let exe = root.join("pengvin.exe");
+    File::create_new(temp.path().join(GAME_EXE))?;
+    ensure!(game_folder(&exe, None).is_err(), "searched above the game's parent");
+    let game = parent.join(GAME_EXE);
+    File::create_new(&game)?;
+    ensure!(game_folder(&exe, None)? == parent, "parent game lookup");
+    File::create_new(subdir.join(GAME_EXE))?;
+    ensure!(game_folder(&exe, None)? == subdir, "game subfolder priority");
+    File::create_new(root.join(GAME_EXE))?;
+    ensure!(game_folder(&exe, None)? == root, "local game priority");
+    ensure!(game_folder(&exe, Some(game))? == parent, "explicit game priority");
+    eprintln!("Windows game location / local / game / parent / explicit OK");
+    Ok(())
+}
+
 fn check_paths() -> Result<()> {
     use pengvin_core::paths;
     let root = paths::home();
@@ -271,13 +293,14 @@ fn check_paths() -> Result<()> {
 
 pub fn check(cpu_only: bool) -> Result<()> {
     check_paths().context("Windows portable folders")?;
+    check_game_folder().context("Windows game location")?;
     eprintln!("[1/5] Windows child process / inherited handles");
     round_trip().context("process handoff")?;
     eprintln!("[2/5] Windows title address range / 64 KiB");
     memory().context("title memory")?;
     eprintln!("  Checking Windows section views");
     section_views().context("Windows pool mapping")?;
-    pengvin_loader::check_windows_image().context("PE image and Winsock")?;
+    pengvin_loader::check_windows_image().context("PE image, Winsock and BCrypt")?;
     {
         use pengvin_gpu::vk::segments::{Segments, width};
         let span = 128u64 << 30;
@@ -392,12 +415,15 @@ fn game_folder(exe: &Path, arg: Option<PathBuf>) -> Result<PathBuf> {
         return Ok(path.parent().context("游戏路径无效")?.to_owned());
     }
     let root = exe.parent().context("程序路径无效")?;
-    for dir in [root.to_owned(), root.join("game")] {
+    // Preserve the two existing locations and search exactly one level up.
+    // Only --game follows this path. Portable state stays beside pengvin.exe.
+    let subdir = root.join("game");
+    for dir in [root, subdir.as_path()].into_iter().chain(root.parent()) {
         if dir.join(GAME_EXE).is_file() {
-            return Ok(dir);
+            return Ok(dir.to_owned());
         }
     }
-    Err(anyhow!("未找到 {GAME_EXE}。请把它拖到 pengvin.exe 上。"))
+    Err(anyhow!("在程序目录、game 子目录和上一级目录均未找到 {GAME_EXE}。也可将游戏文件拖到 pengvin.exe 上。"))
 }
 
 /// One diagnostic if game startup has not reached the first frame.

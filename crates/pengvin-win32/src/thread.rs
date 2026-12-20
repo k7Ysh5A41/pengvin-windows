@@ -1040,6 +1040,8 @@ pub extern "win64" fn ExitThread(dwExitCode: u32) -> ! {
 }
 
 pub extern "win64" fn ExitProcess(uExitCode: u32) -> ! {
+    #[cfg(windows)]
+    pengvin_linux::crash::note_exit("ExitProcess", Some(uExitCode));
     std::process::exit(uExitCode as i32)
 }
 

@@ -132,7 +132,10 @@ pub fn slice_export(dll: &str, function: &str) -> Option<*const c_void> {
 #[cfg(windows)]
 fn native_windows_fastpath(dll: &str, function: &str) -> Option<(&'static str, *const c_void)> {
     // Direct zero-overhead IAT forwarding to native Windows system DLLs for pure,
-    // non-virtualized hot-path primitives (locks, atomics, math, memory copy, audio MMCSS, RNG).
+    // non-virtualized hot-path primitives (locks, atomics, math, memory copy, audio MMCSS).
+    // BCryptOpenAlgorithmProvider returns a title handle. Keep BCryptGenRandom
+    // with the same provider. Its Windows wrapper calls the system RNG with
+    // a null native handle and opens write-watched buffers before filling them.
     let lower = dll.to_ascii_lowercase();
     let is_k32 = matches!(lower.as_str(), "kernel32.dll" | "kernelbase.dll")
         || lower.starts_with("api-ms-win-core-synch")
@@ -238,8 +241,6 @@ fn native_windows_fastpath(dll: &str, function: &str) -> Option<(&'static str, *
         }
     } else if lower == "avrt.dll" {
         "avrt.dll\0"
-    } else if lower == "bcrypt.dll" && matches!(function, "BCryptGenRandom") {
-        "bcrypt.dll\0"
     } else {
         return None;
     };
@@ -385,9 +386,59 @@ extern "win64" fn report_unresolved(name: *const c_char, site: usize) -> ! {
     pengvin_linux::sys::abort_now()
 }
 
+/// Exercise title imports together. Testing only the system-preferred RNG
+/// cannot detect a native BCryptGenRandom receiving a virtual provider.
+#[cfg(any(windows, test))]
+pub(crate) fn check_rng_imports() -> Result<()> {
+    use anyhow::{Context, ensure};
+    use std::ptr::{null, null_mut};
+    type Handle = *mut c_void;
+    type Open = unsafe extern "win64" fn(*mut Handle, *const u16, *const u16, u32) -> i32;
+    type Generate = unsafe extern "win64" fn(Handle, *mut u8, u32, u32) -> i32;
+    type Close = unsafe extern "win64" fn(Handle, u32) -> i32;
+
+    let mut resolver = NativeImportResolver::new();
+    let mut import = |name| -> Result<*const c_void> {
+        let (p, _) = resolver.resolve("BCRYPT.dll", name).with_context(|| format!("missing {name}"))?;
+        ensure!(Some(p) == slice_export("bcrypt.dll", name), "inconsistent lookup for {name}");
+        ensure!(Some(p as usize) == pengvin_win32::stubs::resolve("bcrypt.dll", name),
+            "{name} bypasses the title provider");
+        Ok(p)
+    };
+    // SAFETY: these are the Win64 signatures of the three resolved exports.
+    let (open, generate, close) = unsafe {
+        (
+            std::mem::transmute::<*const c_void, Open>(import("BCryptOpenAlgorithmProvider")?),
+            std::mem::transmute::<*const c_void, Generate>(import("BCryptGenRandom")?),
+            std::mem::transmute::<*const c_void, Close>(import("BCryptCloseAlgorithmProvider")?),
+        )
+    };
+    let name = [b'R' as u16, b'N' as u16, b'G' as u16, 0];
+    let mut handle = null_mut();
+    let mut bytes = [0u8; 32];
+    // SAFETY: name is terminated, handle is writable, and the returned handle
+    // remains open until the synchronous generation call has finished.
+    unsafe {
+        let status = open(&mut handle, name.as_ptr(), null(), 0);
+        ensure!(status == 0 && !handle.is_null(), "opening RNG provider: {status:#x}");
+        let status = generate(handle, bytes.as_mut_ptr(), bytes.len() as u32, 0);
+        let closed = close(handle, 0);
+        ensure!(status == 0 && closed == 0, "provider RNG: {status:#x}, close: {closed:#x}");
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
+        let status = generate(null_mut(), bytes.as_mut_ptr(), bytes.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        ensure!(status == 0, "system-preferred RNG: {status:#x}");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rng_imports_share_the_title_provider() {
+        check_rng_imports().unwrap();
+    }
 
     #[test]
     fn stubs_are_distinct_and_load_their_own_name() {

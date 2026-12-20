@@ -71,6 +71,38 @@ fn module(base: usize) -> &'static str {
         .unwrap_or("?")
 }
 
+/// Some title failures end through a termination API without an unhandled
+/// Windows exception. Record only code locations, before shutdown drains logs.
+pub fn note_exit(api: &str, code: Option<u32>) {
+    use std::io::Write;
+
+    if code == Some(0) || MODULES.get().is_none() {
+        return;
+    }
+    let mut buf = [0u8; 1536];
+    let capacity = buf.len();
+    let mut out = &mut buf[..];
+    let tid = crate::sys::tid();
+    let _ = write!(out, "Windows title exit: api={api} tid={tid}");
+    if let Some(status) = code {
+        let _ = write!(out, " code={status}");
+    }
+    let mut frames = [0usize; 16];
+    let n = crate::thread::unwind::capture(1, &mut frames);
+    for &pc in &frames[..n] {
+        let mut region = winapi::MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: VirtualQuery only inspects the mapping of a captured PC.
+        if unsafe { winapi::VirtualQuery(pc as *const _, &mut region, size_of_val(&region)) } == 0 {
+            continue;
+        }
+        let base = region.AllocationBase as usize;
+        let _ = write!(out, " {pc:#x}({}+{:#x})", module(base), pc.wrapping_sub(base));
+    }
+    let _ = writeln!(out);
+    let used = capacity - out.len();
+    winapi::write_stderr_raw(&buf[..used]);
+}
+
 // Last in our VEH chain, still before Windows' own structured handlers.
 // Report code locations only, then leave dispatch untouched.
 unsafe fn note_exception(code: u32, record: &winapi::EXCEPTION_RECORD, ctx: &mut winapi::CONTEXT) -> bool {

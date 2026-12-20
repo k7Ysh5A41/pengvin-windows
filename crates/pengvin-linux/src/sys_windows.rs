@@ -242,6 +242,7 @@ pub fn flush_before_exit() {
 }
 
 pub fn exit_now(code: i32) -> ! {
+    crate::crash::note_exit("_exit", Some(code as u32));
     flush_before_exit();
     write_profile();
     // SAFETY: terminates process immediately without returning.
@@ -249,6 +250,7 @@ pub fn exit_now(code: i32) -> ! {
 }
 
 pub fn abort_now() -> ! {
+    crate::crash::note_exit("abort", None);
     flush_before_exit();
     std::process::abort()
 }

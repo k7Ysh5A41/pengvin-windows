@@ -1824,6 +1824,8 @@ pub(crate) unsafe extern "win64" fn _cexit() {
 }
 
 pub(crate) unsafe extern "win64" fn exit(code: c_int) -> ! {
+    #[cfg(windows)]
+    pengvin_linux::crash::note_exit("crt.exit", Some(code as u32));
     run_atexit();
     std::process::exit(code)
 }

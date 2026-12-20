@@ -815,6 +815,8 @@ mod host {
     }
 
     pub(super) fn exit(code: i32) -> ! {
+        #[cfg(windows)]
+        pengvin_linux::crash::note_exit("exit", Some(code as u32));
         crate::modules::audio::census::log();
         std::process::exit(code)
     }
@@ -824,6 +826,8 @@ mod host {
     }
 
     pub(super) fn terminate_process(_: *mut c_void, code: u32) -> i32 {
+        #[cfg(windows)]
+        pengvin_linux::crash::note_exit("TerminateProcess", Some(code));
         crate::modules::audio::census::log();
         std::process::exit(code as i32)
     }

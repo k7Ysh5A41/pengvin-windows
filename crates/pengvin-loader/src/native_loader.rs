@@ -959,6 +959,8 @@ pub fn check_windows_image() -> Result<()> {
         }
     }
     eprintln!("PE page protections OK, Winsock imports {0}/{0}", ordinals.len());
+    crate::iat_resolver::check_rng_imports()?;
+    eprintln!("Windows BCrypt / provider and system RNG imports OK");
     Ok(())
 }
 

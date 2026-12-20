@@ -192,8 +192,14 @@ static HWND: AtomicUsize = AtomicUsize::new(0);
 static HINST: AtomicUsize = AtomicUsize::new(0);
 static FOCUSED: AtomicBool = AtomicBool::new(false);
 static FULLSCREEN: Mutex<Option<bool>> = Mutex::new(None);
-static CLIENT_W: AtomicUsize = AtomicUsize::new(1920);
-static CLIENT_H: AtomicUsize = AtomicUsize::new(1080);
+// Publish the two dimensions together so a resize cannot mix two WM_SIZE messages.
+static CLIENT_SIZE: AtomicU64 = AtomicU64::new((1920 << 32) | 1080);
+
+fn remember_client_size(w: u32, h: u32) {
+    if w != 0 && h != 0 {
+        CLIENT_SIZE.store((u64::from(w) << 32) | u64::from(h), Ordering::Release);
+    }
+}
 static KEYS: std::sync::LazyLock<Mutex<HashSet<u8>>> = std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
 static DELTA_X: AtomicI32 = AtomicI32::new(0);
 static DELTA_Y: AtomicI32 = AtomicI32::new(0);
@@ -211,12 +217,7 @@ unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, wparam: usize, l
             0
         }
         WM_SIZE => {
-            let w = (lparam as usize) & 0xFFFF;
-            let h = ((lparam as usize) >> 16) & 0xFFFF;
-            if w > 0 && h > 0 {
-                CLIENT_W.store(w, Ordering::Release);
-                CLIENT_H.store(h, Ordering::Release);
-            }
+            remember_client_size(lparam as u32 & 0xffff, (lparam as u32) >> 16);
             0
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -364,10 +365,16 @@ fn ensure_window() -> Option<NativeWindow> {
             RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32);
             ShowWindow(hwnd, SW_SHOW);
         }
-        HWND.store(hwnd as usize, Ordering::Release);
+        // CreateWindowExW takes outer dimensions. Vulkan presents into the
+        // client area. Overwriting WM_SIZE with (w, h) here forced a new
+        // swapchain on every frame until the first manual resize.
+        let mut rect = RECT::default();
+        // SAFETY: hwnd was just created on this thread and rect is writable.
+        if unsafe { GetClientRect(hwnd, &mut rect) } != 0 {
+            remember_client_size(rect.right.max(0) as u32, rect.bottom.max(0) as u32);
+        }
         HINST.store(hinst as usize, Ordering::Release);
-        CLIENT_W.store(w as usize, Ordering::Release);
-        CLIENT_H.store(h as usize, Ordering::Release);
+        HWND.store(hwnd as usize, Ordering::Release);
         FOCUSED.store(true, Ordering::Release);
         *FULLSCREEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::settings::settings().fullscreen);
         let _ = tx.send(Some((hwnd as usize, hinst as usize)));
@@ -683,8 +690,8 @@ pub fn set_fullscreen(fs: bool) {
 }
 
 pub fn client_size() -> Option<(u32, u32)> {
-    let w = CLIENT_W.load(Ordering::Acquire) as u32;
-    let h = CLIENT_H.load(Ordering::Acquire) as u32;
+    let size = CLIENT_SIZE.load(Ordering::Acquire);
+    let (w, h) = ((size >> 32) as u32, size as u32);
     (w > 0 && h > 0).then_some((w, h))
 }
 
