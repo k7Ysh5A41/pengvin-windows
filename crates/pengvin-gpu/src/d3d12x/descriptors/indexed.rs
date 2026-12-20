@@ -1535,6 +1535,14 @@ pub(crate) fn layout_description(most: u32) -> Vec<u8> {
     out
 }
 
+#[cfg(windows)]
+pub(in crate::d3d12x) fn compiler_layout(ctx: &VkContext) -> Result<VkDescriptorSetLayout, VkError> {
+    if let Some(why) = unsupported(&ctx.descriptor_indexing, u32::MAX) {
+        return Err(VkError::Unsupported(why));
+    }
+    set_layout(ctx, u32::MAX)
+}
+
 fn set_layout(ctx: &VkContext, most: u32) -> Result<VkDescriptorSetLayout, VkError> {
     let (bindings, flags): (Vec<_>, Vec<VkFlags>) = layout_bindings(most).into_iter().unzip();
     let flags_info = VkDescriptorSetLayoutBindingFlagsCreateInfo {

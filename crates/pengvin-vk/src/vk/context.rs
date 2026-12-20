@@ -563,6 +563,18 @@ impl VkContext {
     }
 
     pub fn create() -> Result<Self, VkError> {
+        Self::create_device(true)
+    }
+
+    /// These processes create shader objects only. Keep the same Vulkan
+    /// features as the parent, without reserving another 128 GiB sparse
+    /// title address range and its upload resources per compiler.
+    #[cfg(windows)]
+    pub fn shader_compiler() -> Result<Self, VkError> {
+        Self::create_device(false)
+    }
+
+    fn create_device(title_memory: bool) -> Result<Self, VkError> {
         let Selection {
             lib,
             inst,
@@ -1574,7 +1586,7 @@ impl VkContext {
         let mut queue_plan = plan_queues(
             physical_device,
             &inst,
-            QueueFacts::of(driver_props.driverID, arena_wanted, compute_lanes),
+            QueueFacts::of(driver_props.driverID, title_memory && arena_wanted, compute_lanes),
         )?;
         let framegen_acquire_family = queue_plan.spare.filter(|_| compute_lanes && super::framegen::wanted());
         if let Some(family) = framegen_acquire_family {

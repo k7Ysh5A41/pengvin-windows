@@ -542,13 +542,22 @@ fn stage_in(
                 return Ok((registry.compiled(shader, Some(spirv_key)), Made::DeltaBinary));
             }
             let start = std::time::Instant::now();
-            let shader = timed("shader.driver_ns", || maker.create(&input.desc(ShaderCode::Spirv(words))))?;
+            let (shader, produced) = timed("shader.driver_ns", || {
+                let desc = input.desc(ShaderCode::Spirv(words));
+                #[cfg(windows)]
+                if let Some(vk) = maker.device()
+                    && let Some((shader, binary)) = super::precompile::windows::driver::compile(vk, &desc, &spirv_key)?
+                {
+                    return Ok((shader, Some(binary)));
+                }
+                maker.create(&desc).map(|shader| (shader, None::<Vec<u8>>))
+            })?;
             let compiled = registry.compiled(shader, Some(spirv_key));
             if let (Some(vk), Some(claim)) = (vk, claim) {
                 let cost = start.elapsed().as_micros() as u64;
                 let save = move |vk: &backend::VkBackend| {
                     let _claim = claim;
-                    let binary = vk.shader_object_binary(shader).ok()?;
+                    let binary = produced.or_else(|| vk.shader_object_binary(shader).ok())?;
                     vk.store_object_with_spirv(&key, Some(&spirv_key), true, &binary).ok()?;
                     if let Some(catalog) = &vk.object_store.catalog {
                         catalog.binary(&key, blake3::hash(&binary).as_bytes(), cost);

@@ -247,6 +247,18 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(pengvin_gpu::d3d12x::precompile::DRIVER_COMMAND))
+    {
+        return match pengvin_gpu::d3d12x::precompile::serve() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Windows shader helper: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(windows)]
     if let Some(status) = windows::desktop_launch() {
         return status;
     }

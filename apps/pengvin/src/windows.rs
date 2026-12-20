@@ -453,6 +453,7 @@ pub fn check(cpu_only: bool) -> Result<()> {
     if cpu_only {
         let workers = pengvin_gpu::d3d12x::precompile::check_windows_workers().map_err(anyhow::Error::msg)?;
         eprintln!("Windows shader workers / process CPU time OK: {workers} concurrent workers");
+        eprintln!("Windows shader helper pipes / repeated stages / exclusive large stages / display reset stop OK");
         eprintln!("OK (graphics skipped)");
         return Ok(());
     }

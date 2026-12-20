@@ -24,6 +24,8 @@ pub(super) mod smart;
 pub(super) mod windows;
 #[cfg(windows)]
 pub use windows::check_windows_workers;
+#[cfg(windows)]
+pub use windows::driver::{DRIVER_COMMAND, serve};
 
 const STATE: &str = "precompile.state";
 const POISONED: &str = "precompile-poisoned.txt";
@@ -1340,6 +1342,16 @@ struct JobMeta {
     weight: usize,
     bucket: u8,
     stages: [Option<StageKey>; 3],
+}
+
+// Admit at most one very large estimate at a time; keep smaller jobs
+// moving while that worker holds the bucket. Within each tier, start
+// with short stages. The real SPIR-V size is checked at the driver gate.
+fn amd_schedule(mut meta: JobMeta, words: usize) -> JobMeta {
+    let weight = words.max(meta.weight);
+    meta.bucket = if weight >= 64 * 1024 { 2 } else { 0 };
+    meta.weight = usize::MAX - weight;
+    meta
 }
 
 fn graphics_info(
@@ -3577,6 +3589,15 @@ fn build_prepared(
                     })
                 });
                 let took = started.elapsed();
+                #[cfg(windows)]
+                if built == Built::Failed && windows::driver::failure().is_some() {
+                    // This job was interrupted. Do not turn a display reset
+                    // into a permanent refusal of an unrelated shader.
+                    record(&job_record(END, &key, job));
+                    guard.finished = true;
+                    shared.tick.1.notify_all();
+                    return false;
+                }
                 if recovered && built == Built::Cached {
                     c.recovered.fetch_add(1, Ordering::Relaxed);
                 }
@@ -4758,6 +4779,8 @@ pub fn run(
     // Use the existing stage-aware scheduler on Windows even for a driver
     // with no memory buckets. Reuse only the metadata weights, never the
     // other driver's memory charges or thread caps.
+    let amd_helpers = cfg!(windows) && !first_uses_only && !smart && vk.keeps_objects()
+        && vk.ctx.vendor_id == 0x1002 && vk.ctx.host().descriptors() == crate::vk::host::Descriptors::Indexed;
     let mix = cfg!(windows) && policy.precompile_buckets.is_none() && pool_workers > 1;
     let buckets = if mix {
         crate::vk::host::CompilePolicy::bounded().precompile_buckets
@@ -4843,10 +4866,13 @@ pub fn run(
                 .collect();
             let mut queue = Scheduler::new(
                 &bucketed_items,
-                if mix { [0; 3] } else { buckets.bucket_mb },
+                if mix && amd_helpers { [0, 0, mem_budget_mb] } else if mix { [0; 3] } else { buckets.bucket_mb },
                 mem_budget_mb,
                 mem_budget_mb,
-                |(job, _, _)| job_schedule_info(&sched_ctx, job),
+                |(job, words, _)| {
+                    let meta = job_schedule_info(&sched_ctx, job);
+                    if mix && amd_helpers { amd_schedule(meta, words) } else { meta }
+                },
                 |(_, _, heavy)| match (heavy, mix) {
                     (false, _) => Kind::Light,
                     (true, true) => Kind::Heavy(0),
@@ -4931,6 +4957,17 @@ pub fn run(
     #[cfg(windows)]
     meter.report("plan", 0, &mut note);
     let mut sampled = Instant::now();
+    #[cfg(windows)]
+    let _driver_pass = amd_helpers.then(|| windows::driver::Pass::start(&mut note));
+    #[cfg(windows)]
+    let check_driver = || -> Result<(), String> {
+        if let Some(why) = windows::driver::failure() {
+            flush_state();
+            let saved = super::objects::warm::save_plan()?;
+            return Err(format!("{why}; preserved {saved} pipeline inputs, no driver retry"));
+        }
+        Ok(())
+    };
     for index in 0..pool_workers {
         let shared = Arc::clone(&shared);
         super::compiler::submit(move || run_worker(&shared, index));
@@ -4944,6 +4981,12 @@ pub fn run(
         progress(&p);
         #[cfg(windows)]
         meter.tick(p.done, &mut note);
+        #[cfg(windows)]
+        if windows::driver::failure().is_some() {
+            shared.queue.stop();
+            windows::driver::cancel();
+            break;
+        }
         if p.done + deferred(&shared) >= total {
             break;
         }
@@ -4978,6 +5021,8 @@ pub fn run(
     shared.set_width(pool_workers);
     super::compiler::drain_pool();
     pipeline::flush_outputs();
+    #[cfg(windows)]
+    check_driver()?;
     for line in take_failures(&shared) {
         note(&line);
     }
@@ -5010,6 +5055,11 @@ pub fn run(
             progress(&p);
             #[cfg(windows)]
             meter.tick(p.done, &mut note);
+            #[cfg(windows)]
+            if windows::driver::failure().is_some() {
+                windows::driver::cancel();
+                break;
+            }
             if until(&p) {
                 break;
             }
@@ -5023,15 +5073,20 @@ pub fn run(
     };
     let alone = std::mem::take(&mut *shared.guard.deferred.lock().unwrap_or_else(|e| e.into_inner()));
     shared.guard.serial.store(true, Ordering::Relaxed);
-    let mut run_serial = |job, total| {
+    let mut run_serial = |job, total| -> Result<(), String> {
+        #[cfg(windows)]
+        check_driver()?;
         let one = Arc::clone(&shared);
         let before = shared.counts.done.load(Ordering::Relaxed);
         let estimated_words = classify_job(&shared.programs, job).estimated_spirv_words;
         super::compiler::submit(move || build_or_fail(&one, job, estimated_words));
         wait(&shared, total, &|p| p.done > before);
+        #[cfg(windows)]
+        check_driver()?;
+        Ok(())
     };
     for job in alone {
-        run_serial(job, total);
+        run_serial(job, total)?;
     }
 
     let fallback = standalone_jobs(
@@ -5048,8 +5103,10 @@ pub fn run(
         .sum();
     shared.counts.work_total.fetch_add(fallback_work, Ordering::Relaxed);
     for job in fallback {
-        run_serial(job, total);
+        run_serial(job, total)?;
     }
+    #[cfg(windows)]
+    check_driver()?;
     progress(&snapshot(&shared, total));
     drop(building);
     let _finalize = span_us("prep.finalize_us");
@@ -6319,6 +6376,33 @@ mod stable_id_tests {
         assert!(matches!(next(), Next::Wait));
         sched.finish(&medium, true);
         sched.finish(&large, true);
+    }
+
+    #[test]
+    fn amd_queue_admits_one_large_estimate_and_keeps_small_jobs_runnable() {
+        let sem = HeavySemaphore::new(16);
+        let items = [(0, 64 * 1024), (0, 200 * 1024), (0, 11), (0, 5)];
+        let mut sched = Scheduler::new(
+            &items, [0, 0, 8192], 8192, 8192,
+            |words| amd_schedule(JobMeta { weight: 0, bucket: 0, stages: [None; 3] }, words),
+            |words| if words >= 64 * 1024 { Kind::Heavy(0) } else { Kind::Light },
+        );
+        sched.mix = true;
+        let next = || sched.next(&mut sched.state.lock().unwrap(), &sem);
+        let Next::Item(a) = next() else { panic!("first large job missing") };
+        assert_eq!(a.item.job, 64 * 1024);
+        let Next::Item(b) = next() else { panic!("first small job missing") };
+        assert_eq!(b.item.job, 5);
+        let Next::Item(c) = next() else { panic!("second small job missing") };
+        assert_eq!(c.item.job, 11);
+        assert!(matches!(next(), Next::Wait));
+        sched.finish(&a, true);
+        let Next::Item(d) = next() else { panic!("large job never released") };
+        assert_eq!(d.item.job, 200 * 1024);
+        for dispatched in [b, c, d] {
+            sched.finish(&dispatched, true);
+        }
+        assert!(matches!(next(), Next::Done));
     }
 
     #[test]

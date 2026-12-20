@@ -314,7 +314,15 @@ pub fn pass(
                 break Passed::Failed;
             }
             _ if launches >= LAUNCHES => break Passed::Failed,
-            Some(Message::Checkpoint) => {}
+            Some(Message::Checkpoint) if !cfg!(windows) || wanted != Precompile::All || ran.exit.code() == 0 => {}
+            #[cfg(windows)]
+            _ if wanted == Precompile::All => {
+                reporter.note(&format!(
+                    "shaders: Windows precompile exited unexpectedly (0x{:08x}); no automatic driver retry",
+                    ran.exit.code() as u32
+                ));
+                break Passed::Failed;
+            }
             _ => {
                 reporter.note(&format!(
                     "shaders: the precompile step died (exit {}); it goes on without what it was compiling",
