@@ -1086,6 +1086,12 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
                     teb.teb_base() as usize,
                     stack >> 20
                 );
+                #[cfg(windows)]
+                {
+                    pengvin_linux::crash::snapshot_modules();
+                    eprintln!("Windows title thread tid={} static TLS index={:?}",
+                        pengvin_linux::thread::tid(), pengvin_loader::title_tls_index());
+                }
                 // SAFETY: the image's entry point, its imports bound; it is title code from here.
                 let start: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(entry) };
                 Ok(start())

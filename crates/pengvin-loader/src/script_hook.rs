@@ -2028,7 +2028,9 @@ unsafe fn install(
     }
     if flight {
         for &(name, rva, expected) in &crate::route::flight::SITES {
-            if !text_range.contains(&rva) || bytes.get(rva..rva + expected.len()) != Some(expected) {
+            if !text_range.contains(&rva)
+                || !bytes.get(rva..rva + expected.len()).is_some_and(|code| crate::title_tls::matches_code(code, expected))
+            {
                 bail!("camera flight: {name} (+{rva:#x}) is not the code 1.0.2.1 has there");
             }
         }

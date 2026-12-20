@@ -16,6 +16,8 @@ pub fn child(handoff_fd: u64, channel_fd: u64) -> Result<()> {
     ensure!(handoff_fd != channel_fd && handoff_fd != 0 && channel_fd != 0, "invalid handoff");
     let message = channel::handoff::<String>(handoff_fd).map_err(anyhow::Error::msg)?;
     ensure!(message == MESSAGE, "handoff contents did not match");
+    // Use the disposable child: its synthetic title must not affect the Vulkan checks.
+    pengvin_loader::check_windows_tls().context("Windows title TLS")?;
     // SAFETY: Spec transfers ownership of the child's inherited pipe handle.
     let mut writer = unsafe { File::from_raw_handle(channel_fd as usize as *mut _) };
     writer.write_all(ACK)?;
@@ -43,6 +45,7 @@ fn round_trip() -> Result<()> {
     let mut received = [0; ACK.len()];
     reader.read_exact(&mut received)?;
     ensure!(received == ACK, "return pipe contents did not match");
+    eprintln!("Windows host / title TLS slot zero / two threads OK");
     Ok(())
 }
 

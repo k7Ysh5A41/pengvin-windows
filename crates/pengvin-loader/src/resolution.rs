@@ -797,7 +797,7 @@ pub(crate) unsafe fn matches(base: usize, size: usize, site: &Site) -> Patched {
     // SAFETY: inside the mapped image (checked above).
     let there =
         unsafe { std::slice::from_raw_parts((base + site.at) as *const u8, site.bytes.len()) };
-    if there == site.bytes {
+    if crate::title_tls::matches_code(there, site.bytes) {
         Patched::Done
     } else {
         Patched::Differs

@@ -11,6 +11,10 @@ pub mod haptics;
 pub mod hdr_calibration;
 mod near;
 mod title_tls;
+#[cfg(windows)]
+mod windows_tls;
+#[cfg(windows)]
+pub use windows_tls::{check as check_windows_tls, reserve as reserve_windows_tls};
 pub mod title_read;
 pub use rico::keyboard_events;
 pub use rico::turn;

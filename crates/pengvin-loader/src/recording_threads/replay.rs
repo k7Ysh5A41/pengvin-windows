@@ -6,6 +6,10 @@ use crate::x86_decode::{Flow, decode_insn};
 
 pub const MAX_ADDED: usize = 16;
 
+#[cfg(windows)]
+use crate::windows_tls::OFFSET as TLS_VECTOR;
+#[cfg(unix)]
+static TLS_VECTOR: AtomicUsize = AtomicUsize::new(0x58);
 static TLS_SLOT: AtomicUsize = AtomicUsize::new(0);
 static FLAG_AT: AtomicUsize = AtomicUsize::new(0);
 static INDEX_AT: AtomicUsize = AtomicUsize::new(0);
@@ -28,10 +32,7 @@ struct Entry {
 }
 
 fn block() -> usize {
-    let array: usize;
-    unsafe {
-        std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
-    };
+    let array = crate::title_tls::vector();
     unsafe { ((array + TLS_SLOT.load(Ordering::Relaxed)) as *const usize).read() }
 }
 
@@ -121,7 +122,8 @@ std::arch::global_asm!(
         "
         .globl victory_replay_thunk
     victory_replay_thunk:
-        mov rax, gs:[0x58]
+        mov rax, [rip + {tls_vector}]
+        mov rax, gs:[rax]
         add rax, [rip + {tls_slot}]
         mov rax, [rax]
         add rax, [rip + {flag_at}]
@@ -181,6 +183,7 @@ std::arch::global_asm!(
         ret
         "
     ),
+    tls_vector = sym TLS_VECTOR,
     tls_slot = sym TLS_SLOT,
     flag_at = sym FLAG_AT,
     begin = sym begin,

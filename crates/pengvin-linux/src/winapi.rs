@@ -386,6 +386,11 @@ unsafe extern "system" {
     pub fn GetCurrentProcessId() -> DWORD;
     pub fn GetCurrentThread() -> HANDLE;
     pub fn GetCurrentThreadId() -> DWORD;
+    pub fn TlsAlloc() -> DWORD;
+    pub fn TlsFree(index: DWORD) -> BOOL;
+    pub fn TlsSetValue(index: DWORD, value: LPVOID) -> BOOL;
+    pub fn GetModuleFileNameW(module: HMODULE, file: *mut u16, size: DWORD) -> DWORD;
+    pub fn K32EnumProcessModules(process: HANDLE, modules: *mut HMODULE, bytes: DWORD, needed: *mut DWORD) -> BOOL;
     pub fn GetSystemInfo(lpSystemInfo: *mut SYSTEM_INFO);
     pub fn GetLastError() -> DWORD;
     pub fn SetLastError(dwErrCode: DWORD);

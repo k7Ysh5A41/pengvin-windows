@@ -14,13 +14,65 @@ pub fn register_log_pending(flag: &'static AtomicBool, queued_bytes: &'static At
 pub fn install(_log_path: Option<&Path>) -> Result<(), String> {
     crate::fault::register(
         crate::fault::Order::Crash,
-        &[winapi::EXCEPTION_ACCESS_VIOLATION, winapi::EXCEPTION_ILLEGAL_INSTRUCTION],
+        &[
+            winapi::EXCEPTION_ACCESS_VIOLATION,
+            winapi::EXCEPTION_ILLEGAL_INSTRUCTION,
+        ],
         note_exception,
     )
 }
 
+// Resolve names before the title runs. Calling into the loader from VEH
+// could block on a loader lock already held by the interrupted thread.
+static MODULES: std::sync::OnceLock<Vec<(usize, String)>> = std::sync::OnceLock::new();
+
+pub fn snapshot_modules() {
+    MODULES.get_or_init(|| {
+        let mut handles = vec![std::ptr::null_mut(); 256];
+        loop {
+            let mut needed = 0;
+            let bytes = size_of_val(handles.as_slice()) as u32;
+            // SAFETY: bytes is the exact byte capacity of the output slice.
+            if unsafe {
+                winapi::K32EnumProcessModules(winapi::GetCurrentProcess(), handles.as_mut_ptr(), bytes, &mut needed)
+            } == 0
+            {
+                return Vec::new();
+            }
+            handles.resize(needed as usize / size_of::<winapi::HMODULE>(), std::ptr::null_mut());
+            if needed <= bytes {
+                break;
+            }
+        }
+        let mut modules = Vec::new();
+        for handle in handles {
+            let mut buf = [0u16; 1024];
+            // SAFETY: the API takes a buffer length in wide characters.
+            let n = unsafe { winapi::GetModuleFileNameW(handle, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+            if n != 0 && n < buf.len() {
+                let basename = buf[..n].rsplit(|&u| u == 92 || u == 47).next().unwrap_or_default();
+                modules.push((handle as usize, String::from_utf16_lossy(basename)));
+            }
+        }
+        modules.sort_unstable_by_key(|v| v.0);
+        modules
+    });
+}
+
+fn module(base: usize) -> &'static str {
+    MODULES
+        .get()
+        .and_then(|list| {
+            list.binary_search_by_key(&base, |v| v.0)
+                .ok()
+                .map(|i| list[i].1.as_str())
+        })
+        .filter(|name| name.len() <= 80)
+        .unwrap_or("?")
+}
+
 // Last in our VEH chain, still before Windows' own structured handlers.
-// Record only addresses and protection flags, then leave dispatch untouched.
+// Report code locations only, then leave dispatch untouched.
 unsafe fn note_exception(code: u32, record: &winapi::EXCEPTION_RECORD, ctx: &mut winapi::CONTEXT) -> bool {
     use std::io::Write;
 
@@ -51,13 +103,57 @@ unsafe fn note_exception(code: u32, record: &winapi::EXCEPTION_RECORD, ctx: &mut
     };
     let ip = region(ctx.Rip as usize);
     let target = region(address);
-    let mut buf = [0u8; 512];
+    let mut buf = [0u8; 2048];
     let capacity = buf.len();
     let mut out = &mut buf[..];
-    let _ = writeln!(out,
+    let _ = writeln!(
+        out,
         "Windows exception (first chance) #{n} code={code:#x} tid={thread} rip={:#x} ip_base={:#x} rsp={:#x} {op}={address:#x} base={:#x} state={:#x} protect={:#x} type={:#x}",
-        ctx.Rip, ip.AllocationBase as usize, ctx.Rsp, target.AllocationBase as usize,
-        target.State, target.Protect, target.Type);
+        ctx.Rip,
+        ip.AllocationBase as usize,
+        ctx.Rsp,
+        target.AllocationBase as usize,
+        target.State,
+        target.Protect,
+        target.Type
+    );
+    let base = ip.AllocationBase as usize;
+    let _ = write!(
+        out,
+        "  module={}+{:#x} stack code candidates:",
+        module(base),
+        (ctx.Rip as usize).wrapping_sub(base)
+    );
+    // A leaf in a system DLL often has the return PC at RSP. Limit the
+    // sample to the current page and log only executable addresses. These
+    // are possible return addresses only. Never print raw stack data.
+    let mut stack = [0u8; 512];
+    let limit = stack.len().min(4096 - (ctx.Rsp as usize & 4095));
+    if let Ok(read) = crate::sys::read_own(ctx.Rsp as usize, &mut stack[..limit]) {
+        let mut found = 0;
+        for (slot, bytes) in stack[..read].as_chunks::<8>().0.iter().enumerate() {
+            let pc = usize::from_le_bytes(*bytes);
+            if !(0x10000..0x8000_0000_0000).contains(&pc) {
+                continue;
+            }
+            let code = region(pc);
+            if code.State == winapi::MEM_COMMIT && code.Protect & 0xf0 != 0 {
+                let base = code.AllocationBase as usize;
+                let _ = write!(
+                    out,
+                    " [sp+{:#x}]={pc:#x}({}+{:#x})",
+                    slot * 8,
+                    module(base),
+                    pc.wrapping_sub(base)
+                );
+                found += 1;
+                if found == 8 {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = writeln!(out);
     let used = capacity - out.len();
     winapi::write_stderr_raw(&buf[..used]);
     // SAFETY: preserve the interrupted thread's last-error value.
@@ -102,9 +198,7 @@ pub fn describe_address(address: usize) -> String {
     if got == 0 {
         return format!("{address:#x} (unmapped)");
     }
-    let pending = LOG_PENDING_FLAG
-        .get()
-        .is_some_and(|f| f.load(Ordering::Relaxed));
+    let pending = LOG_PENDING_FLAG.get().is_some_and(|f| f.load(Ordering::Relaxed));
     format!(
         "{address:#x} (base={:#x}, size={:#x}, state={:#x}, protect={:#x}{})",
         mbi.BaseAddress as usize,

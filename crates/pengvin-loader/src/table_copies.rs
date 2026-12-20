@@ -188,10 +188,27 @@ fn stub_code(site: &Site, at: usize, stub: usize, shared: usize) -> Option<Vec<u
     let mut c = Code::default();
     c.put(&[0x50, 0x51, 0x52]);
     c.put(&[0x65, 0x48, 0x8b, 0x14, 0x25]);
+    #[cfg(unix)]
     c.put_u32(TEB_LANE)?;
+    #[cfg(windows)]
+    {
+        // The lane lives in the private guest vector. Callers without a
+        // title thread use the shared lane, leaving the real TEB alone.
+        let slot = crate::windows_tls::offset();
+        if slot == 0 { return None; }
+        c.put_u32(slot)?;
+        c.put(&[0x48, 0x85, 0xd2]);
+        c.jump(JZ, Label::Shared);
+        c.put(&[0x48, 0x8b, 0x92]);
+        c.put_u32(TEB_LANE)?;
+    }
     c.put(&[0x48, 0x85, 0xd2]);
     c.jump(JZ, Label::Shared);
+    // Match this_thread() on each host.
+    #[cfg(unix)]
     c.put(&[0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0]);
+    #[cfg(windows)]
+    c.put(&[0x65, 0x48, 0x8b, 0x04, 0x25, 0x30, 0, 0, 0]);
     c.put(&[0x48, 0x3b, 0x42, disp8(LANE_OWNER)?]);
     c.jump(JNE, Label::Shared);
     c.mark(Label::Claim);

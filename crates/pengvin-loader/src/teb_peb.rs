@@ -13,10 +13,6 @@ use pengvin_pe::ImageInfo;
 
 #[cfg(unix)]
 const ARCH_SET_GS: c_int = 0x1001;
-#[cfg(windows)]
-const BASE_TLS_SLOT: usize = 64;
-#[cfg(not(windows))]
-const BASE_TLS_SLOT: usize = 0;
 
 const TEB_SIZE: usize = 0x2000;
 const PEB_SIZE: usize = 0x2000;
@@ -59,7 +55,6 @@ struct Process {
 static PROCESS: OnceLock<Process> = OnceLock::new();
 
 struct Live {
-    teb: usize,
     tls_array: usize,
     later: Vec<(usize, usize)>,
 }
@@ -80,6 +75,14 @@ thread_local! {
 }
 
 const TLS_SLOTS: usize = 512;
+#[cfg(unix)]
+const TLS_BYTES: usize = TLS_SLOTS * 8;
+// The second page holds per-thread descriptor bookkeeping, outside Windows' TEB.
+#[cfg(windows)]
+const TLS_BYTES: usize = 0x2000;
+#[cfg(windows)]
+const _: () = assert!(TLS_SLOTS * 8 <= crate::table_copies::TEB_LANE
+    && crate::table_copies::TEB_LANE + 8 <= TLS_BYTES);
 
 fn tls_block(t: &TlsTemplate) -> Result<(*mut u8, usize)> {
     let len = (t.len + t.zero_fill).max(1).next_multiple_of(4096);
@@ -268,8 +271,12 @@ pub unsafe fn set_up_process(images: &[(usize, &ImageInfo)]) -> Result<()> {
     let mut modules = Vec::new();
     let mut templates = Vec::new();
     for (i, &(base, info)) in images.iter().enumerate() {
+        anyhow::ensure!(info.tls.is_none() || templates.len() < TLS_SLOTS, "no static TLS index left");
+        #[cfg(windows)]
+        // SAFETY: the images are private, writable and not executing yet.
+        unsafe { crate::windows_tls::prepare(base, info)? };
         // SAFETY: the caller's contract.
-        let (tls, callbacks) = unsafe { read_tls(base, info, (BASE_TLS_SLOT + templates.len()) as u32) };
+        let (tls, callbacks) = unsafe { read_tls(base, info, templates.len() as u32) };
         if let Some(t) = tls {
             templates.push(t);
         }
@@ -314,10 +321,13 @@ pub unsafe fn add_image(base: usize, info: &ImageInfo) -> Result<()> {
     };
     let callbacks = {
         let mut tls = p.tls.write().unwrap_or_else(|e| e.into_inner());
-        let index = BASE_TLS_SLOT + tls.len();
+        let index = tls.len();
         if info.tls.is_some() && index >= TLS_SLOTS {
             anyhow::bail!("no TLS index left: {TLS_SLOTS} images have static TLS");
         }
+        #[cfg(windows)]
+        // SAFETY: this new module is still writable and has not run.
+        unsafe { crate::windows_tls::prepare(base, info)? };
         // SAFETY: the caller's contract.
         let (template, callbacks) = unsafe { read_tls(base, info, index as u32) };
         if let Some(t) = template {
@@ -541,7 +551,7 @@ impl TebPeb {
             anyhow::bail!("no native process: set_up_process first");
         };
         let teb_base = map(TEB_SIZE, "TEB")?;
-        let tls_array = map(TLS_SLOTS * 8, "TLS array")?;
+        let tls_array = map(TLS_BYTES, "TLS array")?;
         let mut tls_blocks = Vec::new();
         // Held until the thread is live, so a later image's index reaches it either way.
         let tls = process.tls.read().unwrap_or_else(|e| e.into_inner());
@@ -571,7 +581,6 @@ impl TebPeb {
         TEB.with(|t| t.set(teb_base as usize));
         crate::table_copies::lane_taken(teb_base as usize);
         LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(Live {
-            teb: teb_base as usize,
             tls_array: tls_array as usize,
             later: Vec::new(),
         });
@@ -594,37 +603,27 @@ impl TebPeb {
         unsafe {
             std::arch::asm!("mov {}, gs:[0x30]", out(reg) teb_base, options(nostack, readonly));
         }
-        let teb = teb_base as *mut Teb;
-        // SAFETY: valid Windows TEB pointer.
-        let orig_tls_array = unsafe { (*teb).tls_pointer };
-        let tls_array = map(TLS_SLOTS * 8, "TLS array")?;
-        // Clone host thread's existing TLS slots 0..BASE_TLS_SLOT so native DLLs keep working.
-        if !orig_tls_array.is_null() {
-            let mut buf = [0u8; BASE_TLS_SLOT * 8];
-            let copied = pengvin_linux::mem::copy_from(orig_tls_array as usize, &mut buf);
-            if copied > 0 {
-                // SAFETY: fresh writable tls_array.
-                unsafe { ptr::copy_nonoverlapping(buf.as_ptr(), tls_array, copied) };
-            }
-        }
+        let orig_tls_array = crate::windows_tls::vector() as *mut u8;
+        let tls_array = map(TLS_BYTES, "title TLS array")?;
         let mut tls_blocks = Vec::new();
         let tls = process.tls.read().unwrap_or_else(|e| e.into_inner());
-        for (i, t) in tls.iter().enumerate() {
-            let index = BASE_TLS_SLOT + i;
-            if index >= TLS_SLOTS {
-                break;
+        let setup = (|| -> Result<()> {
+            for (index, template) in tls.iter().enumerate() {
+                let (block, len) = tls_block(template)?;
+                // SAFETY: set_up_process and add_image bound the number of templates.
+                unsafe { (tls_array as *mut usize).add(index).write(block as usize) };
+                tls_blocks.push((block, len));
             }
-            let (block, len) = tls_block(t)?;
-            // SAFETY: slot index < TLS_SLOTS.
-            unsafe { (tls_array as *mut usize).add(index).write(block as usize) };
-            tls_blocks.push((block, len));
+            crate::windows_tls::bind(tls_array)
+        })();
+        if let Err(error) = setup {
+            for (block, len) in tls_blocks { unmap(block, len); }
+            unmap(tls_array, TLS_BYTES);
+            return Err(error);
         }
-        // SAFETY: installs extended TLS array on the real Windows TEB (restored in Drop).
-        unsafe { (*teb).tls_pointer = tls_array };
         TEB.with(|t| t.set(teb_base));
-        crate::table_copies::lane_taken(teb_base);
+        crate::table_copies::lane_taken(tls_array as usize);
         LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(Live {
-            teb: teb_base,
             tls_array: tls_array as usize,
             later: Vec::new(),
         });
@@ -660,11 +659,24 @@ impl TebPeb {
 
 impl Drop for TebPeb {
     fn drop(&mut self) {
-        TEB.with(|t| t.set(0));
-        crate::table_copies::lane_given(self.teb_base as usize);
+        #[cfg(unix)]
+        {
+            TEB.with(|t| t.set(0));
+            crate::table_copies::lane_given(self.teb_base as usize);
+        }
+        #[cfg(windows)]
+        {
+            crate::table_copies::lane_given(self.tls_array as usize);
+            // Never release an array that is still visible to this thread.
+            if let Err(error) = crate::windows_tls::bind(self.orig_tls_array) {
+                tracing::error!(%error, "could not detach title TLS");
+                return;
+            }
+            TEB.with(|t| t.set(if self.orig_tls_array.is_null() { 0 } else { self.teb_base as usize }));
+        }
         let later = {
             let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-            let at = live.iter().position(|l| l.teb == self.teb_base as usize);
+            let at = live.iter().position(|l| l.tls_array == self.tls_array as usize);
             at.map(|i| live.swap_remove(i).later).unwrap_or_default()
         };
         #[cfg(unix)]
@@ -675,16 +687,7 @@ impl Drop for TebPeb {
             }
             unmap(self.teb_base, TEB_SIZE);
         }
-        #[cfg(windows)]
-        {
-            // SAFETY: restore original host Windows TLS array before freeing ours so
-            // LdrShutdownThread never touches freed memory.
-            unsafe {
-                let teb = self.teb_base as *mut Teb;
-                (*teb).tls_pointer = self.orig_tls_array;
-            }
-        }
-        unmap(self.tls_array, TLS_SLOTS * 8);
+        unmap(self.tls_array, TLS_BYTES);
         for &(block, len) in &self.tls_blocks {
             unmap(block, len);
         }

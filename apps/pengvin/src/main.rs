@@ -259,6 +259,11 @@ fn main() -> ExitCode {
         let offline = offline.is_some_and(|o| o == pengvin_linux::programs::OFFLINE);
         pengvin_linux::programs::serve(offline);
     }
+    #[cfg(windows)]
+    if maps_the_title() && let Err(error) = pengvin_loader::reserve_windows_tls() {
+        eprintln!("Windows title TLS: {error}");
+        return ExitCode::FAILURE;
+    }
     let window = maps_the_title().then(|| pengvin_linux::mem::hold(pengvin_linux::mem::SPACE));
     let _logging = pengvin_core::logging::init();
     if !isolates_its_network() {
