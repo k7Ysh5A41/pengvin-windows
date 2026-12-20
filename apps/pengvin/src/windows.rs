@@ -71,6 +71,72 @@ fn memory() -> Result<()> {
     Ok(())
 }
 
+// Reproduce the first image allocation's pool and 64 KiB alias with no
+// Vulkan dependency. Also check the second view and the failure path.
+fn section_views() -> Result<()> {
+    use pengvin_linux::{mem::{self, Access, Owner, Place}, winapi};
+    use std::os::windows::io::OwnedHandle;
+    const K64: usize = 64 << 10;
+    const GRAIN: usize = 2 << 20;
+    const BYTES: usize = 2 * GRAIN;
+    const MARK: u64 = 0x1234_5678_abcd_9876;
+    // SAFETY: private, unnamed pagefile-backed section, no shared user data.
+    let section = unsafe {
+        winapi::CreateFileMappingW(winapi::INVALID_HANDLE_VALUE, std::ptr::null_mut(),
+            winapi::PAGE_READWRITE, 0, BYTES as u32, std::ptr::null())
+    };
+    if section.is_null() {
+        return Err(io::Error::last_os_error()).context("CreateFileMappingW");
+    }
+    // SAFETY: this check owns the section until all its views are closed.
+    let _section = unsafe { OwnedHandle::from_raw_handle(section) };
+    let pages = |second| mem::Pages {
+        kind: mem::Kind::Ram, fd: section as isize, ours: false, bytes: BYTES,
+        grain: GRAIN, offsets: vec![Some(0), Some(second)], whole: false, window: true,
+    };
+    ensure!(mem::store(pages(BYTES as u64)).is_err(), "published a failed second section view");
+    let store = mem::store(pages(GRAIN as u64)).map_err(|e| anyhow!("two-view store: {e}"))?;
+    let window = mem::window(store).context("missing pool window")?;
+    let alias = mem::reserve(Place::Anywhere, K64, K64, Owner::Ours)
+        .map_err(|e| anyhow!("alias reservation: {e}"))?;
+    let check = (|| -> Result<()> {
+        mem::commit(alias, K64, Access::ReadWrite).map_err(|e| anyhow!("private commit: {e}"))?;
+        for offset in [GRAIN - K64, GRAIN] {
+            mem::map_unpublished(alias, K64, store, offset as u64, Access::ReadWrite)
+                .map_err(|e| anyhow!("map alias at pool offset {offset:#x}: {e}"))?;
+            let at = window + offset;
+            ensure!(mem::readable(at, K64) && mem::readable(alias, K64), "inaccessible view at {offset:#x}");
+            // SAFETY: both checked read/write views belong to this single-threaded probe.
+            unsafe {
+                (at as *mut u64).write_volatile(MARK ^ offset as u64);
+                ensure!((alias as *const u64).read_volatile() == MARK ^ offset as u64, "pool to alias mismatch");
+                (alias as *mut u64).write_volatile(!MARK);
+                ensure!((at as *const u64).read_volatile() == !MARK, "alias to pool mismatch");
+            }
+            ensure!(mem::shown_bytes(store) == K64, "missing alias accounting");
+            mem::unmap(alias, K64).map_err(|e| anyhow!("unmap alias: {e}"))?;
+            ensure!(mem::shown_bytes(store) == 0, "alias still counted after unmap");
+        }
+        mem::page_gone(store, 1).map_err(|e| anyhow!("unmap pool grain: {e}"))?;
+        ensure!(!mem::readable(window + GRAIN, K64), "unmapped pool grain still readable");
+        mem::page_back(store, 1, GRAIN as u64).map_err(|e| anyhow!("remap pool grain: {e}"))?;
+        ensure!(mem::readable(window + GRAIN, K64), "remapped pool grain inaccessible");
+        // SAFETY: the second view has been restored over the same live section.
+        ensure!(unsafe { ((window + GRAIN) as *const u64).read_volatile() } == !MARK, "remap lost data");
+        Ok(())
+    })();
+    if mem::shown_bytes(store) != 0 {
+        let _ = mem::unmap(alias, K64);
+    }
+    let release = mem::release(alias);
+    let close = mem::close(store);
+    check?;
+    release.map_err(|e| anyhow!("release alias: {e}"))?;
+    close.map_err(|e| anyhow!("close pool: {e}"))?;
+    eprintln!("Windows section views / 2 x 2 MiB / 64 KiB alias / remap OK");
+    Ok(())
+}
+
 fn check_paths() -> Result<()> {
     use pengvin_core::paths;
     let root = paths::home();
@@ -107,6 +173,8 @@ pub fn check(cpu_only: bool) -> Result<()> {
     round_trip().context("process handoff")?;
     eprintln!("[2/5] Windows title address range / 64 KiB");
     memory().context("title memory")?;
+    eprintln!("  Checking Windows section views");
+    section_views().context("Windows pool mapping")?;
     pengvin_loader::check_windows_image().context("PE image and Winsock")?;
     {
         use pengvin_gpu::vk::segments::{Segments, width};
@@ -176,7 +244,11 @@ pub fn check(cpu_only: bool) -> Result<()> {
         }
     }
     eprintln!("[4/5] Win32 surface / SDR swapchain / RGB test frame");
+    eprintln!("  [4a] Creating Win32 window");
     let window = pengvin_win32::window::title_window().context("creating a Win32 window")?;
+    eprintln!("  [4a] Win32 window ready, initializing title memory");
+    pengvin_gpu::um::check_windows_memory().map_err(anyhow::Error::msg).context("Windows unified memory")?;
+    eprintln!("  [4a] Title memory and CPU alias OK");
     pengvin_gpu::splash::check_windows_present(ctx, window).context("Windows presentation")?;
     eprintln!("[5/5] D3D12X backend / GPU transfer and readback");
     pengvin_gpu::check_windows_backend().map_err(anyhow::Error::msg).context("graphics initialization")?;

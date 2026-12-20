@@ -967,6 +967,13 @@ pub fn up() -> bool {
     get().is_some()
 }
 
+/// Exercise the same provider and two-grain CPU alias probe as the first
+/// native image allocation, but surface its error to win-check immediately.
+#[cfg(windows)]
+pub fn check_windows_memory() -> Result<(), String> {
+    loaded().as_ref().map(|_| ()).map_err(Clone::clone)
+}
+
 pub(crate) fn track_title_pages() {
     let Some(um) = get() else {
         return;
@@ -1134,18 +1141,27 @@ impl Um {
             )
         };
         let offset = GRAIN - K64 as u64;
-        let shown = !at.is_null()
-            && self.show_as((0, window), offset, K64, at as usize, READ_WRITE)
-            && unsafe {
-                ((cpu + offset as usize) as *mut u64).write_volatile(MARK);
-                (at as *const u64).read_volatile() == MARK
-            };
+        let mapped = !at.is_null() && self.show_as((0, window), offset, K64, at as usize, READ_WRITE);
+        #[cfg(windows)]
+        let accessible = mapped && pengvin_linux::mem::readable(cpu + offset as usize, K64)
+            && pengvin_linux::mem::readable(at as usize, K64);
+        #[cfg(not(windows))]
+        let accessible = mapped;
+        // SAFETY: both mappings were made read/write, and this probe is
+        // the sole owner of the pool and its alias.
+        let shown = accessible && unsafe {
+            ((cpu + offset as usize) as *mut u64).write_volatile(MARK);
+            (at as *const u64).read_volatile() == MARK
+        };
+        let hidden = !mapped || self.hide(at as usize, K64);
         if !at.is_null() {
-            self.hide(at as usize, K64);
             unsafe { mem::VirtualFree(at, 0, mem::MEM_RELEASE) };
         }
         self.paged_gone(window);
-        shown
+        if !shown || !hidden {
+            tracing::error!(mapped, accessible, shown, hidden, "unified memory: 64 KiB pool alias probe failed");
+        }
+        shown && hidden
     }
 
     fn paged(&self, bytes: u64, card: bool) -> Option<(usize, usize)> {
