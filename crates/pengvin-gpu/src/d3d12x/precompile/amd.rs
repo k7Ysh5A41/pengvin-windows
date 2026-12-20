@@ -5,19 +5,53 @@ use std::sync::{Condvar, Mutex};
 pub(super) const LARGE: usize = 64 * 1024;
 const EXTRA_LARGE: usize = 2 * 1024 * 1024;
 const HEADROOM: u64 = 8 << 30;
+pub(super) const MAX: usize = 8;
+
+// Allow four GiB of *available* physical and commit capacity per lane.
+// Cut back as soon as headroom falls; ramp up only after successful work.
+pub(super) fn ceiling(workers: usize, available: Option<u64>) -> usize {
+    let lanes = match available.map(|n| n >> 30) {
+        Some(32..) => MAX,
+        Some(24..) => 6,
+        Some(16..) => 4,
+        Some(8..) => 2,
+        _ => 1,
+    };
+    lanes.min(workers.max(1))
+}
+
+pub(super) fn next_limit(current: usize, cap: usize, imports: usize, queued: usize) -> usize {
+    let grow = imports > 0 && queued > 0;
+    (current + if grow { 2 } else { 0 }).min(cap)
+}
 
 pub(super) fn exclusive(words: usize, paired: bool, available: Option<u64>) -> bool {
     words >= EXTRA_LARGE
         || (words >= LARGE && !(paired && available.is_some_and(|n| n >= HEADROOM)))
 }
 
-#[derive(Default)]
 struct State {
-    busy: [bool; 2],
+    busy: [bool; MAX],
+    limit: usize,
     waiting_exclusive: usize,
 }
 
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            busy: [false; MAX],
+            limit: 2,
+            waiting_exclusive: 0,
+        }
+    }
+}
+
 impl State {
+    fn full(&self) -> bool {
+        // A previous, wider window can still have work in the upper slots.
+        self.busy.iter().filter(|b| **b).count() >= self.limit
+    }
+
     fn reserve(&mut self, alone: bool) -> Option<usize> {
         if alone {
             if self.busy.iter().any(|b| *b) {
@@ -26,10 +60,10 @@ impl State {
             self.busy.fill(true);
             return Some(0);
         }
-        if self.waiting_exclusive != 0 {
+        if self.waiting_exclusive != 0 || self.full() {
             return None;
         }
-        let slot = self.busy.iter().position(|b| !*b)?;
+        let slot = self.busy[..self.limit].iter().position(|b| !*b)?;
         self.busy[slot] = true;
         Some(slot)
     }
@@ -65,7 +99,20 @@ impl Slots {
     }
 
     pub fn full(&self) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).busy == [true; 2]
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).full()
+    }
+
+    pub fn limit(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).limit
+    }
+
+    pub fn set_limit(&self, limit: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let old = state.limit;
+        state.limit = limit.clamp(1, MAX);
+        if state.limit > old {
+            self.ready.notify_all();
+        }
     }
 }
 
@@ -84,6 +131,61 @@ impl Drop for Permit<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_grows_only_with_demand_and_completed_imports() {
+        let cap = ceiling(16, Some(51 << 30));
+        let initial = cap.min(4);
+        assert_eq!(initial, 4);
+        assert_eq!(next_limit(initial, cap, 0, 12), 4);
+        assert_eq!(next_limit(initial, cap, 10, 0), 4);
+        assert_eq!(next_limit(initial, cap, 10, 12), 6);
+        assert_eq!(next_limit(6, cap, 20, 10), 8);
+        assert_eq!(next_limit(8, cap, 20, 8), 8);
+        assert_eq!(next_limit(8, ceiling(16, Some(14 << 30)), 20, 8), 2);
+        assert_eq!(ceiling(16, None), 1);
+        assert_eq!(ceiling(16, Some(7 << 30)), 1);
+        assert_eq!(ceiling(3, Some(48 << 30)), 3);
+    }
+
+    #[test]
+    fn a_smaller_window_accounts_for_older_requests_in_high_slots() {
+        let mut state = State {
+            limit: 8,
+            ..State::default()
+        };
+        for i in 0..8 {
+            assert_eq!(state.reserve(false), Some(i));
+        }
+        assert_eq!(state.reserve(false), None);
+        state.limit = 2;
+        state.busy[..6].fill(false);
+        assert_eq!(state.reserve(false), None);
+        state.busy[7] = false;
+        assert_eq!(state.reserve(false), Some(0));
+        assert!(state.full());
+    }
+
+    #[test]
+    fn eight_permits_are_returned_before_an_exclusive_stage_runs() {
+        let slots = Slots::default();
+        slots.set_limit(usize::MAX);
+        assert_eq!(slots.limit(), MAX);
+        let mut active = Vec::new();
+        for n in 0..MAX {
+            let permit = slots.acquire(false);
+            assert_eq!(permit.slot, n);
+            active.push(permit);
+        }
+        assert!(slots.full());
+        drop(active);
+        let alone = slots.acquire(true);
+        assert!(slots.full());
+        slots.set_limit(4);
+        assert!(slots.full());
+        drop(alone);
+        assert!(!slots.full());
+    }
 
     #[test]
     fn parallel_mode_allows_the_observed_stages_but_keeps_a_memory_guard() {

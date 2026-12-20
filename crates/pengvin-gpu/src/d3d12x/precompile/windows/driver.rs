@@ -19,17 +19,72 @@ const MAX_BYTES: usize = 64 << 20;
 const HELLO: &[u8; 4] = b"PVD1";
 
 // One Pass per step process. Never hold PROCESSES during compilation.
-static PIPES: [Mutex<Option<Pipe>>; 2] = [const { Mutex::new(None) }; 2];
+static PIPES: [Mutex<Option<Pipe>>; amd::MAX] = [const { Mutex::new(None) }; amd::MAX];
 static SLOTS: LazyLock<amd::Slots> = LazyLock::new(amd::Slots::default);
-static PAIRED: AtomicBool = AtomicBool::new(false);
+static LARGE_LIMIT: AtomicUsize = AtomicUsize::new(1);
 static OVERLAPS: AtomicUsize = AtomicUsize::new(0);
 
-fn requested() -> bool {
-    std::env::var_os("PENGVIN_WIN10_PARALLEL").is_some_and(|v| v == "1")
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Exclusive,
+    Paired,
+    Auto,
 }
 
-pub(in crate::d3d12x::precompile) fn paired() -> bool {
-    PAIRED.load(Ordering::Acquire)
+impl Mode {
+    fn requested() -> Self {
+        match std::env::var("PENGVIN_WIN10_PARALLEL").as_deref() {
+            Ok("auto") => Self::Auto,
+            Ok("1" | "2") => Self::Paired,
+            _ => Self::Exclusive,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Exclusive => "exclusive",
+            Self::Paired => "paired",
+            Self::Auto => "auto",
+        }
+    }
+
+    fn widths(self, workers: usize, available: Option<u64>) -> (usize, usize) {
+        match self {
+            Self::Exclusive => (1, 2),
+            Self::Paired => (2, 2),
+            Self::Auto => (
+                workers.clamp(1, amd::MAX),
+                amd::ceiling(workers, available).min(4),
+            ),
+        }
+    }
+}
+
+fn headroom() -> Option<u64> {
+    super::super::windows_memory().map(|(ram, commit)| ram.min(commit))
+}
+
+// The scheduler can prepare up to the ceiling. The slot pool separately
+// bounds actual driver calls, including calls after a memory cutback.
+pub(in crate::d3d12x::precompile) fn large_limit() -> usize {
+    LARGE_LIMIT.load(Ordering::Acquire)
+}
+
+pub(super) fn imported() -> usize {
+    IMPORTS.load(Ordering::Relaxed)
+}
+
+pub(super) fn adjust(imports: usize) {
+    let limit = large_limit();
+    if limit <= 2 || failure().is_some() {
+        return;
+    }
+    let cap = amd::ceiling(limit, headroom());
+    let current = SLOTS.limit();
+    let next = amd::next_limit(current, cap, imports, QUEUED.load(Ordering::Relaxed));
+    if next != current {
+        SLOTS.set_limit(next);
+    }
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -41,19 +96,28 @@ pub(in crate::d3d12x::precompile) struct Pass {
 }
 
 impl Pass {
-    pub(in crate::d3d12x::precompile) fn start(note: &mut impl FnMut(&str)) -> Self {
+    pub(in crate::d3d12x::precompile) fn start(
+        workers: usize,
+        note: &mut impl FnMut(&str),
+    ) -> Self {
         let watch = super::display::Watch::start()
             .map_err(|e| {
                 note(&format!("Windows Display 4101 watch unavailable: {e}"));
             })
             .ok();
         // Do not relax the default if display reset monitoring is unavailable.
-        let parallel = requested() && watch.is_some();
-        PAIRED.store(parallel, Ordering::Release);
+        let mode = if watch.is_some() {
+            Mode::requested()
+        } else {
+            Mode::Exclusive
+        };
+        let (max_large, initial) = mode.widths(workers, headroom());
+        LARGE_LIMIT.store(max_large, Ordering::Release);
+        SLOTS.set_limit(initial);
         ACTIVE.store(true, Ordering::Release);
         note(&format!(
-            "Windows AMD shader helpers: 2 shared compilers, large_mode={}, Display 4101 watch={}",
-            if parallel { "paired" } else { "exclusive" },
+            "Windows AMD shader helpers: large_mode={} limit={initial} max_large={max_large} Display 4101 watch={}",
+            mode.name(),
             watch.is_some()
         ));
         Self { _watch: watch }
@@ -66,7 +130,8 @@ impl Drop for Pass {
             drop(slot.lock().unwrap_or_else(|e| e.into_inner()).take());
         }
         ACTIVE.store(false, Ordering::Release);
-        PAIRED.store(false, Ordering::Release);
+        LARGE_LIMIT.store(1, Ordering::Release);
+        SLOTS.set_limit(2);
     }
 }
 
@@ -129,9 +194,11 @@ pub(super) fn cpu_time() -> Duration {
 pub(super) fn stats() -> String {
     let processes = PROCESSES.lock().unwrap_or_else(|e| e.into_inner());
     let mut text = format!(
-        "helpers={} imported={} driver_queue={} large_overlaps={}",
+        "helpers={} limit={} headroom_mib={} imported={} driver_queue={} large_overlaps={}",
         processes.len(),
-        IMPORTS.load(Ordering::Relaxed),
+        SLOTS.limit(),
+        headroom().map_or_else(|| "unknown".into(), |n| (n >> 20).to_string()),
+        imported(),
         QUEUED.load(Ordering::Relaxed),
         OVERLAPS.load(Ordering::Relaxed)
     );
@@ -340,12 +407,15 @@ pub(in crate::d3d12x) fn compile(
         return Ok(None);
     };
     let identity = vk.object_store.identity;
-    let parallel = paired();
-    let available = if parallel && words.len() >= amd::LARGE {
-        super::super::windows_memory().map(|(ram, commit)| ram.min(commit))
-    } else {
-        None
-    };
+    let limit = large_limit();
+    let parallel = limit > 1;
+    let available = if parallel { headroom() } else { None };
+    if limit > 2 {
+        let cap = amd::ceiling(limit, available);
+        if cap < SLOTS.limit() {
+            SLOTS.set_limit(cap);
+        }
+    }
     run_limited(amd::exclusive(words.len(), parallel, available), |pipe| {
         if let Some(why) = failure() {
             return Err(why.to_owned());
@@ -501,14 +571,32 @@ pub(super) fn check() -> io::Result<()> {
         return Err(io::Error::other("unexpected helper EOF accepted"));
     }
     drop((a, b));
-    let parallel = requested();
-    let alone = amd::exclusive(878_153, parallel, Some(52 << 30));
-    if alone == parallel {
+    let mode = Mode::requested();
+    let free = Some(52 << 30);
+    let (max_large, initial) = mode.widths(16, free);
+    let parallel = max_large > 1;
+    if amd::exclusive(878_153, parallel, free) == parallel {
         return Err(io::Error::other("unexpected large stage mode"));
     }
+    LARGE_LIMIT.store(max_large, Ordering::Release);
+    SLOTS.set_limit(initial);
+    if mode == Mode::Auto {
+        for wanted in [6, 8] {
+            SLOTS.set_limit(amd::next_limit(
+                SLOTS.limit(),
+                amd::ceiling(max_large, free),
+                12,
+                10,
+            ));
+            if SLOTS.limit() != wanted {
+                return Err(io::Error::other("unexpected shader concurrency ramp"));
+            }
+        }
+    }
+    let width = SLOTS.limit();
     eprintln!(
-        "Windows shader test: large_mode={}",
-        if parallel { "paired" } else { "exclusive" }
+        "Windows shader test: large_mode={} initial={initial} tested={width}",
+        mode.name()
     );
     run_limited(amd::exclusive(878_153, parallel, None), |_| {
         if !SLOTS.full() {
@@ -518,12 +606,25 @@ pub(super) fn check() -> io::Result<()> {
     })?;
     std::thread::scope(|scope| {
         let (tx, rx) = std::sync::mpsc::channel();
-        for _ in 0..2 {
+        for _ in 0..width {
             let tx = tx.clone();
             scope.spawn(move || {
                 run_limited(
                     amd::exclusive(if parallel { 878_153 } else { 1 }, parallel, Some(52 << 30)),
-                    |_| {
+                    |pipe| {
+                        let words = [0x07230203, 0xff0a];
+                        let desc = ShaderObjectDesc {
+                            stage: 1,
+                            next_stage: 16,
+                            flags: 0,
+                            required_subgroup_size: Some(32),
+                            code: ShaderCode::Spirv(&words),
+                        };
+                        if exchange(pipe, 0, [0; 32], &desc, &words).ok().as_deref()
+                            != Some([3, 2, 35, 7, 10, 255, 0, 0].as_slice())
+                        {
+                            return;
+                        }
                         let (release, hold) = std::sync::mpsc::channel::<()>();
                         if tx.send(release).is_ok() {
                             let _ = hold.recv_timeout(Duration::from_secs(10));
@@ -534,17 +635,21 @@ pub(super) fn check() -> io::Result<()> {
         }
         drop(tx);
         let mut active = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..width {
             active.push(
                 rx.recv_timeout(Duration::from_secs(5))
                     .map_err(io::Error::other)?,
             );
         }
-        if PIPES.iter().any(|slot| slot.try_lock().is_ok()) || !SLOTS.full() {
+        if PIPES[..width].iter().any(|slot| slot.try_lock().is_ok())
+            || !SLOTS.full()
+            || PROCESSES.lock().unwrap_or_else(|e| e.into_inner()).len() != width
+        {
             return Err(io::Error::other("shared compiler limit not enforced"));
         }
         Ok(())
     })?;
+    drop(Pass { _watch: None });
     ACTIVE.store(true, Ordering::Release);
     lost_device();
     let stopped = failure().is_some_and(|why| why.contains("VK_ERROR_DEVICE_LOST"));

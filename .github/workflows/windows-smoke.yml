@@ -48,9 +48,12 @@ jobs:
           & "$root\Check-Windows.cmd" --cpu-only
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (!(Select-String -Quiet -Path "$root\logs\launch\WinCheck-*.log" -SimpleMatch 'large_mode=exclusive')) { throw 'Missing conservative mode' }
-          & "$root\Start-Faster.cmd" --cpu-only
+          & "$root\Start-Faster.cmd" 2 --cpu-only
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (!(Select-String -Quiet -Path "$root\logs\launch\WinCheck-*.log" -SimpleMatch 'large_mode=paired')) { throw 'Missing paired mode' }
+          & "$root\Start-Faster.cmd" --cpu-only
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Select-String -Quiet -Path "$root\logs\launch\WinCheck-*.log" -SimpleMatch 'large_mode=auto initial=4 tested=8')) { throw 'Adaptive shader test did not reach 8 helpers' }
           if ($env:PENGVIN_WIN10_PARALLEL) { throw 'Shader setting leaked into parent' }
           if (!(Test-Path "$root\temp")) { throw 'Missing portable temp directory' }
           if (Get-ChildItem -Force $caller) { throw 'Unexpected data outside portable folder' }

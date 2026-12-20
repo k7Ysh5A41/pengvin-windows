@@ -1348,8 +1348,8 @@ struct JobMeta {
 
 // Within each tier start with short stages. The real SPIR-V size and
 // current memory headroom are checked again before taking a driver slot.
-fn amd_charge(budget: usize, paired: bool) -> usize {
-    if paired { (budget / 2).max(1) } else { budget }
+fn amd_charge(budget: usize, large_limit: usize) -> usize {
+    (budget / large_limit.max(1)).max(1)
 }
 
 fn amd_schedule(mut meta: JobMeta, words: usize) -> JobMeta {
@@ -4792,11 +4792,11 @@ pub fn run(
     let amd_helpers = cfg!(windows) && !first_uses_only && !smart && vk.keeps_objects()
         && vk.ctx.vendor_id == 0x1002 && vk.ctx.host().descriptors() == crate::vk::host::Descriptors::Indexed;
     #[cfg(windows)]
-    let _driver_pass = amd_helpers.then(|| windows::driver::Pass::start(&mut note));
+    let _driver_pass = amd_helpers.then(|| windows::driver::Pass::start(pool_workers, &mut note));
     #[cfg(windows)]
-    let paired = windows::driver::paired();
+    let large_limit = windows::driver::large_limit();
     #[cfg(not(windows))]
-    let paired = false;
+    let large_limit = 1;
     let mix = cfg!(windows) && policy.precompile_buckets.is_none() && pool_workers > 1;
     let buckets = if mix {
         crate::vk::host::CompilePolicy::bounded().precompile_buckets
@@ -4882,7 +4882,7 @@ pub fn run(
                 .collect();
             let mut queue = Scheduler::new(
                 &bucketed_items,
-                if mix && amd_helpers { [0, 0, amd_charge(mem_budget_mb, paired)] } else if mix { [0; 3] } else { buckets.bucket_mb },
+                if mix && amd_helpers { [0, 0, amd_charge(mem_budget_mb, large_limit)] } else if mix { [0; 3] } else { buckets.bucket_mb },
                 mem_budget_mb,
                 mem_budget_mb,
                 |(job, words, _)| {
@@ -6420,12 +6420,39 @@ mod stable_id_tests {
     }
 
     #[test]
+    fn amd_auto_queue_can_fill_eight_independent_large_slots() {
+        let sem = HeavySemaphore::new(16);
+        let items: Vec<_> = (0..9).map(|n| (0, 629_547 + n)).collect();
+        let budget = 27_251;
+        let mut sched = Scheduler::new(
+            &items, [0, 0, amd_charge(budget, 8)], budget, budget,
+            |words| amd_schedule(JobMeta { weight: 0, bucket: 0, stages: [None; 3] }, words),
+            |_| Kind::Heavy(0),
+        );
+        sched.mix = true;
+        let next = || sched.next(&mut sched.state.lock().unwrap(), &sem);
+        let mut active = Vec::new();
+        for _ in 0..8 {
+            let Next::Item(d) = next() else { panic!("independent large stage held back") };
+            active.push(d);
+        }
+        assert!(matches!(next(), Next::Wait));
+        sched.finish(&active.pop().unwrap(), true);
+        let Next::Item(d) = next() else { panic!("ninth stage not released") };
+        active.push(d);
+        for d in active {
+            sched.finish(&d, true);
+        }
+        assert!(matches!(next(), Next::Done));
+    }
+
+    #[test]
     fn amd_paired_queue_can_dispatch_a_second_independent_large_job() {
         let sem = HeavySemaphore::new(16);
         let items = [(0, 751_265), (0, 813_614), (0, 878_153)];
         let budget = 27_251;
         let mut sched = Scheduler::new(
-            &items, [0, 0, amd_charge(budget, true)], budget, budget,
+            &items, [0, 0, amd_charge(budget, 2)], budget, budget,
             |words| amd_schedule(JobMeta { weight: 0, bucket: 0, stages: [None; 3] }, words),
             |_| Kind::Heavy(0),
         );

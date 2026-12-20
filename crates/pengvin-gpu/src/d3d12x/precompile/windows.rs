@@ -93,6 +93,7 @@ impl Drop for Active {
 pub(super) struct Meter {
     at: Instant,
     cpu: Option<Duration>,
+    imported: usize,
     done: usize,
 }
 
@@ -101,6 +102,7 @@ impl Meter {
         Self {
             at: Instant::now(),
             cpu: cpu_time(unsafe { winapi::GetCurrentProcess() }).map(|cpu| cpu + driver::cpu_time()),
+            imported: driver::imported(),
             done: 0,
         }
     }
@@ -118,6 +120,9 @@ impl Meter {
             }
             None => "unknown".to_owned(),
         };
+        if phase == "compile" {
+            driver::adjust(next.imported.saturating_sub(self.imported));
+        }
         let held = super::super::objects::warm::checkpoint_plan();
         note(&format!(
             "Windows shaders: phase={phase} pid={} CPU={cpu} jobs/s={:.1} translating={} driver={} binary={} waiting_for_stage={} held={held} {}",
