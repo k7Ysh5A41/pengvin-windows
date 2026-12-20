@@ -524,11 +524,14 @@ pub fn check_windows_present(ctx: &'static VkContext, window: pengvin_win32::win
         }
     }
     // Drop the presenter first so its queue is idle before freeing the image.
-    let image = upload(ctx, 96, 54, &pixels)?;
+    let image = upload_with_progress(ctx, 96, 54, &pixels, |stage| eprintln!("  [4b] {stage}"))?;
+    eprintln!("  [4c] Creating Win32 surface and SDR presenter");
     let mut presenter = SwapchainPresenter::new(ctx, window, 640, 360, Output::Sdr)?;
+    eprintln!("  [4c] Presenter ready");
     let planes = [Plane { image: &image, space: Space::Srgb, source: None, placement: None, key: None }];
     let mut shown = 0;
     for frame in 0..6 {
+        eprintln!("  [4d] Presenting RGB frame {}", frame + 1);
         if presenter.present(&planes, frame)? {
             shown += 1;
         }
@@ -537,6 +540,10 @@ pub fn check_windows_present(ctx: &'static VkContext, window: pengvin_win32::win
         return Err(VkError::Unsupported("no frame was presented to the Windows swapchain".into()));
     }
     std::thread::sleep(Duration::from_millis(900));
+    eprintln!("  [4d] {shown} frames presented, releasing presenter and test image");
+    drop(presenter);
+    drop(image);
+    eprintln!("  [4d] SDR presentation OK");
     Ok(())
 }
 
@@ -546,11 +553,23 @@ fn upload(
     height: u32,
     rgba: &[u8],
 ) -> Result<NativeImage, VkError> {
+    upload_with_progress(ctx, width, height, rgba, |_| {})
+}
+
+fn upload_with_progress(
+    ctx: &'static VkContext,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    progress: impl Fn(&str),
+) -> Result<NativeImage, VkError> {
     const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
+    progress("Creating and binding RGBA image");
     let image = NativeImage::create(
         ctx,
         crate::vk::NativeImageDesc::tex2d(DXGI_FORMAT_R8G8B8A8_UNORM, width, height, 1),
     )?;
+    progress("Creating image staging buffer");
     let staging = ctx.create_buffer(
         rgba.len() as u64,
         VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -565,6 +584,7 @@ fn upload(
     }
     // SAFETY: our mapped staging buffer, `rgba.len()` bytes.
     unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr(), staging.mapped, rgba.len()) };
+    progress("Recording image upload");
     let queue = ctx.graphics_queue();
     let mut pool = VK_NULL_HANDLE;
     let mut fence = VK_NULL_HANDLE;
@@ -709,8 +729,10 @@ fn upload(
             signalSemaphoreInfoCount: 0,
             pSignalSemaphoreInfos: std::ptr::null(),
         };
+        progress("Submitting image upload");
         queue.submit2(ctx, &[submit], fence)?;
         submitted = true;
+        progress("Waiting on image upload fence");
         ctx.wait_fence(fence)
     })();
     // Submitted but the wait ended without the completion known: the fence, pool, staging buffer and image may still be in use, so they are kept (a lost device frees them).

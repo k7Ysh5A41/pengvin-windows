@@ -56,22 +56,6 @@ impl Access {
             _ => Access::None,
         }
     }
-
-    fn file_map_access(self) -> u32 {
-        match self {
-            Access::ReadWrite | Access::ReadWriteExecute => {
-                winapi::FILE_MAP_READ
-                    | winapi::FILE_MAP_WRITE
-                    | if self == Access::ReadWriteExecute {
-                        winapi::FILE_MAP_EXECUTE
-                    } else {
-                        0
-                    }
-            }
-            Access::ReadExecute => winapi::FILE_MAP_READ | winapi::FILE_MAP_EXECUTE,
-            _ => winapi::FILE_MAP_READ,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -532,7 +516,7 @@ struct ResEntry {
 
 struct Stored {
     pages: Pages,
-    window: usize,
+    window: Vec<WindowSlot>,
     shown: Vec<usize>,
 }
 
@@ -1116,7 +1100,11 @@ impl Table {
                 entry.runs.insert(s, Run { end: start, ..r });
             }
             if r.end > end {
-                entry.runs.insert(end, r);
+                let mut right = r;
+                if let Source::Store { offset, .. } = &mut right.source {
+                    *offset += (end - s) as u64;
+                }
+                entry.runs.insert(end, right);
             }
         }
         entry.runs.insert(start, Run { end, ..new_run });
@@ -1274,36 +1262,111 @@ pub fn ram() -> Anonymous {
     })
 }
 
-pub fn store(pages: Pages) -> Result<Store, Refused> {
-    let window = if pages.window && pages.bytes > 0 {
-        let w = alloc_placeholder(Place::Anywhere, pages.bytes, ALLOC_GRANULARITY)?;
-        if let Some(mv3) = winapi::map_view_of_file3() {
-            let section = pages.fd as winapi::HANDLE;
-            for (idx, off_opt) in pages.offsets.iter().enumerate() {
-                if let Some(off) = off_opt {
-                    let dst = w + idx * pages.grain;
-                    let len = pages.grain.min(pages.bytes.saturating_sub(idx * pages.grain));
-                    // SAFETY: maps section page into placeholder window.
-                    unsafe {
-                        mv3(
-                            section,
-                            winapi::GetCurrentProcess(),
-                            dst as *mut c_void,
-                            *off,
-                            len,
-                            winapi::MEM_REPLACE_PLACEHOLDER,
-                            winapi::PAGE_READWRITE,
-                            std::ptr::null_mut(),
-                            0,
-                        );
-                    }
-                }
+// A section view must replace one entire placeholder. Keep ownership of
+// every split (including the unsplit tail) while constructing the window.
+struct WindowSlot {
+    at: usize,
+    len: usize,
+    mapped: bool,
+}
+
+impl Drop for WindowSlot {
+    fn drop(&mut self) {
+        // SAFETY: each slot owns either a whole section view or a placeholder.
+        let released = unsafe {
+            if self.mapped {
+                winapi::UnmapViewOfFile(self.at as *const c_void)
+            } else {
+                winapi::VirtualFree(self.at as *mut c_void, 0, winapi::MEM_RELEASE)
             }
+        };
+        if released == 0 {
+            tracing::warn!(error = %Refused::kernel(), "cannot release CPU pool window");
         }
-        w
-    } else {
-        0
+    }
+}
+
+fn replace_view(fd: crate::BackingHandle, at: usize, offset: u64, len: usize, access: Access) -> Result<(), Refused> {
+    let map = winapi::map_view_of_file3().ok_or(Refused::Kernel(127))?;
+    let dst = at as *mut c_void;
+    // SAFETY: MEM_REPLACE_PLACEHOLDER only accepts an exact placeholder.
+    // The section belongs to the pool and remains live during the call.
+    let view = unsafe {
+        map(fd as winapi::HANDLE, winapi::GetCurrentProcess(), dst, offset, len,
+            winapi::MEM_REPLACE_PLACEHOLDER, access.bits(), std::ptr::null_mut(), 0)
     };
+    if view.is_null() {
+        return Err(Refused::kernel());
+    }
+    if view != dst {
+        // SAFETY: only the view just returned belongs to this failed operation.
+        unsafe { winapi::UnmapViewOfFile(view) };
+        return Err(Refused::Shape);
+    }
+    Ok(())
+}
+
+fn preserve_view(at: usize) -> Result<(), Refused> {
+    let unmap = winapi::unmap_view_of_file2().ok_or(Refused::Kernel(127))?;
+    // SAFETY: this is the start of a section view owned by the mapping table.
+    if unsafe { unmap(winapi::GetCurrentProcess(), at as *mut c_void, winapi::MEM_PRESERVE_PLACEHOLDER) } == 0 {
+        return Err(Refused::kernel());
+    }
+    Ok(())
+}
+
+fn preserve_placeholder(at: usize, len: usize) -> Result<(), Refused> {
+    // SAFETY: split an owned placeholder, or restore a whole private
+    // replacement to its original placeholder when len is zero.
+    let flags = winapi::MEM_RELEASE | winapi::MEM_PRESERVE_PLACEHOLDER;
+    if unsafe { winapi::VirtualFree(at as *mut c_void, len, flags) } == 0 {
+        return Err(Refused::kernel());
+    }
+    Ok(())
+}
+
+fn pool_window(pages: &Pages) -> Result<Vec<WindowSlot>, Refused> {
+    if !pages.window || pages.bytes == 0 {
+        return Ok(Vec::new());
+    }
+    if !pages.grain.is_multiple_of(ALLOC_GRANULARITY) {
+        return Err(Refused::Shape);
+    }
+    let reserve = winapi::virtual_alloc2().ok_or(Refused::Kernel(127))?;
+    let span = pages.bytes.checked_next_multiple_of(ALLOC_GRANULARITY).ok_or(Refused::Asked)?;
+    let mut slots = Vec::with_capacity(pages.offsets.len());
+    // SAFETY: a fresh, inaccessible reservation for the host window. It does
+    // not need to occupy the low address range reserved for the title.
+    let base = unsafe {
+        reserve(winapi::GetCurrentProcess(), std::ptr::null_mut(), span,
+            winapi::MEM_RESERVE | winapi::MEM_RESERVE_PLACEHOLDER, winapi::PAGE_NOACCESS,
+            std::ptr::null_mut(), 0)
+    };
+    if base.is_null() {
+        return Err(Refused::kernel());
+    }
+    slots.push(WindowSlot { at: base as usize, len: span, mapped: false });
+    for (i, &offset) in pages.offsets.iter().enumerate() {
+        let at = slots[i].at;
+        let rest = slots[i].len;
+        if rest > pages.grain {
+            preserve_placeholder(at, pages.grain)?;
+            slots[i].len = pages.grain;
+            slots.push(WindowSlot { at: at + pages.grain, len: rest - pages.grain, mapped: false });
+        }
+        if let Some(off) = offset {
+            replace_view(pages.fd, at, off, slots[i].len, Access::ReadWrite)?;
+            slots[i].mapped = true;
+        }
+    }
+    Ok(slots)
+}
+
+pub fn store(pages: Pages) -> Result<Store, Refused> {
+    if pages.grain == 0 || pages.bytes.div_ceil(pages.grain) != pages.offsets.len() {
+        return Err(Refused::Shape);
+    }
+    let window = pool_window(&pages)?;
     let n = pages.offsets.len();
     let s = transact(|t| {
         t.next_store += 1;
@@ -1331,17 +1394,13 @@ pub fn close(store: Store) -> Result<(), Refused> {
         }
         Ok(t.stores.remove(&store.0))
     })?;
-    if let Some(s) = removed
-        && s.window != 0
-    {
-        unsafe { winapi::VirtualFree(s.window as *mut c_void, 0, winapi::MEM_RELEASE) };
-    }
+    drop(removed);
     STORE_GENERATION.fetch_add(1, Ordering::Release);
     Ok(())
 }
 
 pub fn window(store: Store) -> Option<usize> {
-    transact(|t| t.stores.get(&store.0).map(|s| s.window).filter(|&w| w != 0))
+    transact(|t| t.stores.get(&store.0)?.window.first().map(|slot| slot.at))
 }
 
 pub fn showing(store: Store, offset: u64, len: usize) -> Result<Vec<Range<usize>>, Refused> {
@@ -1391,27 +1450,14 @@ pub fn page_back(store: Store, page: usize, offset: u64) -> Result<(), Refused> 
         if page >= s.pages.offsets.len() {
             return Err(Refused::Asked);
         }
-        s.pages.offsets[page] = Some(offset);
-        if s.window != 0
-            && let Some(mv3) = winapi::map_view_of_file3()
-        {
-            let dst = s.window + page * s.pages.grain;
-            let len = s.pages.grain.min(s.pages.bytes.saturating_sub(page * s.pages.grain));
-            // SAFETY: replaces window placeholder with section view.
-            unsafe {
-                mv3(
-                    s.pages.fd as winapi::HANDLE,
-                    winapi::GetCurrentProcess(),
-                    dst as *mut c_void,
-                    offset,
-                    len,
-                    winapi::MEM_REPLACE_PLACEHOLDER,
-                    winapi::PAGE_READWRITE,
-                    std::ptr::null_mut(),
-                    0,
-                );
+        if let Some(slot) = s.window.get_mut(page) {
+            if slot.mapped {
+                return if s.pages.offsets[page] == Some(offset) { Ok(()) } else { Err(Refused::Taken) };
             }
+            replace_view(s.pages.fd, slot.at, offset, slot.len, Access::ReadWrite)?;
+            slot.mapped = true;
         }
+        s.pages.offsets[page] = Some(offset);
         Ok(())
     })
 }
@@ -1423,6 +1469,13 @@ pub fn page_gone(store: Store, page: usize) -> Result<(), Refused> {
         };
         if page >= s.pages.offsets.len() {
             return Err(Refused::Asked);
+        }
+        if s.shown[page] != 0 {
+            return Err(Refused::Stores);
+        }
+        if let Some(slot) = s.window.get_mut(page) && slot.mapped {
+            preserve_view(slot.at)?;
+            slot.mapped = false;
         }
         s.pages.offsets[page] = None;
         Ok(())
@@ -1441,6 +1494,32 @@ pub fn map_unpublished(
     access: Access,
 ) -> Result<(), Refused> {
     map_inner(at, len, store, offset, access, false)
+}
+
+fn view_region(at: usize) -> Result<winapi::MEMORY_BASIC_INFORMATION, Refused> {
+    let mut info = winapi::MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: VirtualQuery inspects the address without dereferencing it.
+    if unsafe { winapi::VirtualQuery(at as *const c_void, &mut info, size_of::<winapi::MEMORY_BASIC_INFORMATION>()) } == 0 {
+        return Err(Refused::kernel());
+    }
+    Ok(info)
+}
+
+// A committed private replacement must be freed as an entire allocation
+// (dwSize = 0). A remaining placeholder needs a split only for a subrange.
+fn prepare_view(at: usize, len: usize) -> Result<(), Refused> {
+    let info = view_region(at)?;
+    if info.RegionSize < len {
+        return Err(Refused::Shape);
+    }
+    let exact = info.AllocationBase as usize == at && info.RegionSize == len;
+    match info.State {
+        winapi::MEM_RESERVE if exact => Ok(()),
+        winapi::MEM_RESERVE => preserve_placeholder(at, len),
+        winapi::MEM_COMMIT if exact && info.Type == winapi::MEM_PRIVATE
+            && view_region(at + len)?.AllocationBase != info.AllocationBase => preserve_placeholder(at, 0),
+        _ => Err(Refused::Taken),
+    }
 }
 
 fn map_inner(
@@ -1465,43 +1544,32 @@ fn map_inner(
         let Some(s) = t.stores.get_mut(&store.0) else {
             return Err(Refused::Gone);
         };
-        let section = s.pages.fd as winapi::HANDLE;
-        if let Some(mv3) = winapi::map_view_of_file3() {
-            let mut done = 0usize;
-            while done < len {
-                let from = offset as usize + done;
-                let (page, within) = (from / s.pages.grain, from % s.pages.grain);
-                let n = (s.pages.grain - within).min(len - done);
-                let off = s.pages.offsets.get(page).copied().flatten().ok_or(Refused::Gone)?;
-                let dst = at + done;
-                // SAFETY: splits placeholder if needed, then maps section view into `dst`.
-                unsafe {
-                    winapi::VirtualFree(
-                        dst as *mut c_void,
-                        n,
-                        winapi::MEM_RELEASE | winapi::MEM_PRESERVE_PLACEHOLDER,
-                    );
-                    let got = mv3(
-                        section,
-                        winapi::GetCurrentProcess(),
-                        dst as *mut c_void,
-                        off + within as u64,
-                        n,
-                        winapi::MEM_REPLACE_PLACEHOLDER,
-                        access.bits(),
-                        std::ptr::null_mut(),
-                        0,
-                    );
-                    if got.is_null() {
-                        return Err(Refused::kernel());
-                    }
+        if !entry.uses_placeholder || offset.checked_add(len as u64).is_none_or(|n| n > s.pages.bytes as u64) {
+            return Err(Refused::Shape);
+        }
+        let mut views = Vec::new();
+        let mut done = 0;
+        while done < len {
+            let from = offset as usize + done;
+            let (page, within) = (from / s.pages.grain, from % s.pages.grain);
+            let n = (s.pages.grain - within).min(len - done);
+            let off = s.pages.offsets[page].ok_or(Refused::Gone)?;
+            let file_offset = off.checked_add(within as u64).ok_or(Refused::Asked)?;
+            views.push((at + done, page, file_offset, n));
+            done += n;
+        }
+        for (i, &(dst, _, off, n)) in views.iter().enumerate() {
+            if let Err(why) = prepare_view(dst, n)
+                .and_then(|()| replace_view(s.pages.fd, dst, off, n, access))
+            {
+                for &(made, ..) in &views[..i] {
+                    preserve_view(made)?;
                 }
-                s.shown[page] += n;
-                done += n;
+                return Err(why);
             }
-        } else {
-            let _ = access.file_map_access();
-            return Err(Refused::Kernel(40));
+        }
+        for &(_, page, _, n) in &views {
+            s.shown[page] += n;
         }
         t.set_run(
             base,
@@ -1543,31 +1611,56 @@ pub fn unmap(at: usize, len: usize) -> Result<(), Refused> {
         if end > entry.end {
             return Err(Refused::NotReserved);
         }
-        if let Some(unmap2) = winapi::unmap_view_of_file2() {
-            // SAFETY: unmaps view while keeping placeholder for future mappings.
-            unsafe {
-                unmap2(
-                    winapi::GetCurrentProcess(),
-                    at as *mut c_void,
-                    winapi::MEM_PRESERVE_PLACEHOLDER,
-                );
+        // One logical range may span multiple section views. Validate all
+        // boundaries before touching any of them, then account for each one.
+        let mut views = Vec::new();
+        let first = entry.runs.range(..=at).next_back().map_or(at, |(&k, _)| k);
+        for (&start, run) in entry.runs.range(first..end) {
+            let Source::Store { store, offset } = run.source else { continue };
+            if run.end <= at {
+                continue;
             }
-        } else {
-            unsafe { winapi::UnmapViewOfFile(at as *const c_void) };
+            let s = t.stores.get(&store.0).ok_or(Refused::Gone)?;
+            let mut dst = at.max(start);
+            let stop = end.min(run.end);
+            while dst < stop {
+                let info = view_region(dst)?;
+                let n = info.RegionSize;
+                let from = offset as usize + (dst - start);
+                if info.Type != winapi::MEM_MAPPED || info.AllocationBase as usize != dst
+                    || n == 0 || n > stop - dst || n > s.pages.grain - from % s.pages.grain
+                    || view_region(dst + n)?.AllocationBase == info.AllocationBase
+                {
+                    return Err(Refused::Shape);
+                }
+                views.push((dst, n, store, from / s.pages.grain));
+                dst += n;
+            }
         }
-        t.set_run(
-            base,
-            at,
-            end,
-            Run {
-                end,
+        let coalesce = views.len() > 1 && views.iter().map(|v| v.1).sum::<usize>() == len;
+        for (dst, n, store, page) in views {
+            let s = t.stores.get_mut(&store.0).ok_or(Refused::Gone)?;
+            let shown = s.shown.get_mut(page).ok_or(Refused::Shape)?;
+            let remaining = shown.checked_sub(n).ok_or(Refused::Shape)?;
+            preserve_view(dst)?;
+            *shown = remaining;
+            t.set_run(base, dst, dst + n, Run {
+                end: dst + n,
                 state: State::Reserved,
                 access: Access::None,
                 source: Source::Nothing,
                 method: dirty::Method::Faults,
                 published: true,
-            },
-        );
+            });
+        }
+        if coalesce {
+            // SAFETY: all views in this range are now adjacent placeholders.
+            // If coalescing fails they remain individually reserved.
+            let flags = winapi::MEM_RELEASE | winapi::MEM_COALESCE_PLACEHOLDERS;
+            if unsafe { winapi::VirtualFree(at as *mut c_void, len, flags) } == 0 {
+                tracing::warn!(error = %Refused::kernel(), "cannot coalesce unmapped section views");
+            }
+        }
         STORE_GENERATION.fetch_add(1, Ordering::Release);
         Ok(())
     })
