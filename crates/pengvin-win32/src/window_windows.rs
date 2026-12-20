@@ -147,6 +147,11 @@ const MOUSE_MOVE_ABSOLUTE: u16 = 0x01;
 #[link(name = "user32")]
 unsafe extern "system" {
     fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) -> u16;
+    fn CreateWindowExA(
+        ex_style: u32, class: *const u8, name: *const u8, style: u32,
+        x: i32, y: i32, width: i32, height: i32,
+        parent: usize, menu: usize, instance: usize, param: *mut c_void,
+    ) -> usize;
     fn CreateWindowExW(
         dwExStyle: u32,
         lpClassName: *const u16,
@@ -299,6 +304,9 @@ unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, wparam: usize, l
 }
 
 fn ensure_window() -> Option<NativeWindow> {
+    // The title and the Vulkan surface can both request the first window.
+    static CREATING: Mutex<()> = Mutex::new(());
+    let _creating = CREATING.lock().unwrap_or_else(|e| e.into_inner());
     let existing = HWND.load(Ordering::Acquire);
     if existing != 0 {
         return Some(NativeWindow::Win32 {
@@ -837,6 +845,26 @@ pub fn layered_surface(_hwnd: usize) -> Option<Arc<LayeredFrame>> {
 }
 
 // Win32 user32 exports used by the title PE image.
+
+// Like the Unix host, give the title's top-level ANSI window the same
+// identity as the surface. Leave child, plugin and utility windows native.
+unsafe extern "win64" fn win_create_window_ex_a(
+    ex_style: u32, class: *const u8, name: *const u8, style: u32,
+    x: i32, y: i32, width: i32, height: i32,
+    parent: usize, menu: usize, instance: usize, param: *mut c_void,
+) -> usize {
+    const WS_CHILD: u32 = 0x4000_0000;
+    if parent == 0 && style & WS_CHILD == 0 && !name.is_null()
+        // SAFETY: CreateWindowExA requires a NUL-terminated title when non-null.
+        && unsafe { std::ffi::CStr::from_ptr(name.cast()) } == c"Americas"
+        && let Some(NativeWindow::Win32 { hwnd, .. }) = title_window()
+    {
+        tracing::info!("Windows: sharing the PengVIn window with Americas");
+        return hwnd as usize;
+    }
+    // SAFETY: pass the original arguments through to the matching user32 API.
+    unsafe { CreateWindowExA(ex_style, class, name, style, x, y, width, height, parent, menu, instance, param) }
+}
 extern "win64" fn win_get_client_rect(_hwnd: usize, rect: *mut RECT) -> i32 {
     if rect.is_null() {
         return 0;
@@ -870,6 +898,7 @@ extern "win64" fn win_show_cursor(show: i32) -> i32 {
 
 pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
     match name {
+        "CreateWindowExA" => Some(win_create_window_ex_a as *const () as usize),
         "GetClientRect" => Some(win_get_client_rect as *const () as usize),
         "GetWindowRect" => Some(win_get_window_rect as *const () as usize),
         "GetForegroundWindow" => Some(win_get_foreground_window as *const () as usize),

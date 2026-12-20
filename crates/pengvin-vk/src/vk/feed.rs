@@ -179,7 +179,8 @@ impl WatchRun {
         self.at..self.end
     }
 
-    fn new(at: u64, end: u64) -> Self {
+    /// A page-aligned CPU view range for the title memory write watch.
+    pub fn new(at: u64, end: u64) -> Self {
         Self { at, end, listed: None }
     }
 }

@@ -3723,8 +3723,13 @@ pub(crate) fn present_planes(
                 n.saturating_sub(prev_frame),
             )
         };
+        #[cfg(windows)]
+        let write_faults = Some(pengvin_linux::mem::dirty::faults_taken());
+        #[cfg(not(windows))]
+        let write_faults: Option<u64> = None;
         tracing::info!(
             frame = n,
+            write_faults,
             planes = planes.len(),
             presented,
             draws = crate::d3d12x::drawn(),

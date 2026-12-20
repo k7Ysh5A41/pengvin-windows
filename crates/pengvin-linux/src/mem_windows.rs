@@ -837,6 +837,9 @@ impl Table {
             return Ok(());
         }
         let old = self.reservations.remove(&base).unwrap();
+        if old.watched.is_some() {
+            dirty::forget_range(base, old.end);
+        }
         if old.uses_placeholder && winapi::virtual_alloc2().is_some() {
             let g_start = range.start;
             let g_len = range.end - range.start;
@@ -885,7 +888,7 @@ impl Table {
                     shell: old.shell,
                     uses_placeholder: old.uses_placeholder,
                     write_watch: old.write_watch,
-                    watched: old.watched,
+                    watched: None,
                     runs,
                 },
             );
@@ -915,9 +918,11 @@ impl Table {
         let shell = first.shell;
         let uses_placeholder = first.uses_placeholder;
         let write_watch = first.write_watch;
-        let watched = first.watched;
         for &k in &keys {
-            self.reservations.remove(&k);
+            let old = self.reservations.remove(&k).unwrap();
+            if old.watched.is_some() {
+                dirty::forget_range(k, old.end);
+            }
         }
         if uses_placeholder && winapi::virtual_alloc2().is_some() {
             // SAFETY: coalesces adjacent free placeholders back into one.
@@ -953,7 +958,7 @@ impl Table {
                 shell,
                 uses_placeholder,
                 write_watch,
-                watched,
+                watched: None,
                 runs,
             },
         );
@@ -1111,6 +1116,9 @@ impl Table {
             }
         }
         entry.runs.insert(start, Run { end, ..new_run });
+        if entry.watched.is_some() && !entry.write_watch {
+            dirty::changed(base, start, end, new_run);
+        }
     }
 }
 
@@ -1638,13 +1646,26 @@ pub fn unmap(at: usize, len: usize) -> Result<(), Refused> {
             let stop = end.min(run.end);
             while dst < stop {
                 let info = view_region(dst)?;
-                let n = info.RegionSize;
-                let from = offset as usize + (dst - start);
-                if info.Type != winapi::MEM_MAPPED || info.AllocationBase as usize != dst
-                    || n == 0 || n > stop - dst || n > s.pages.grain - from % s.pages.grain
-                    || view_region(dst + n)?.AllocationBase == info.AllocationBase
-                {
+                if info.Type != winapi::MEM_MAPPED || info.AllocationBase as usize != dst {
                     return Err(Refused::Shape);
+                }
+                // The write watch changes protection per page. VirtualQuery
+                // splits a single section view at each protection change.
+                let from = offset as usize + (dst - start);
+                let limit = (stop - dst).min(s.pages.grain - from % s.pages.grain);
+                let mut n = info.RegionSize;
+                loop {
+                    if n == 0 || n > limit {
+                        return Err(Refused::Shape);
+                    }
+                    let next = view_region(dst + n)?;
+                    if next.AllocationBase != info.AllocationBase {
+                        break;
+                    }
+                    if next.RegionSize == 0 || next.Type != winapi::MEM_MAPPED {
+                        return Err(Refused::Shape);
+                    }
+                    n = n.checked_add(next.RegionSize).ok_or(Refused::Shape)?;
                 }
                 views.push((dst, n, store, from / s.pages.grain));
                 dst += n;
@@ -1961,6 +1982,57 @@ pub mod dirty {
         end: usize,
         write_watch: bool,
         bitmap: Vec<AtomicU64>,
+        // Only committed, logically read-write pages may be opened by the VEH.
+        writable: Vec<AtomicU64>,
+    }
+
+    impl WatchRegion {
+        fn changed(&self, start: usize, end: usize, run: Run) {
+            let lo = (start - self.base) / PAGE;
+            let hi = (end - self.base) / PAGE;
+            for word in lo / 64..hi.div_ceil(64) {
+                let first = lo.saturating_sub(word * 64);
+                let last = (hi - word * 64).min(64);
+                let mask = (!0u64 << first) & (!0u64 >> (64 - last));
+                if run.state == State::Committed && run.access == Access::ReadWrite {
+                    self.writable[word].fetch_or(mask, Ordering::Release);
+                    // The first drain must include writes made before the watch
+                    // was installed, including a new view at an old address.
+                    self.bitmap[word].fetch_or(mask, Ordering::Release);
+                } else {
+                    self.writable[word].fetch_and(!mask, Ordering::Release);
+                    if run.state != State::Committed {
+                        self.bitmap[word].fetch_and(!mask, Ordering::Release);
+                    }
+                }
+            }
+        }
+
+        // Section views can be adjacent but VirtualProtect may not span two
+        // views. A 64 KiB allocation-granularity block lies within one view.
+        fn protect_bits(&self, word: usize, mut bits: u64, protection: u32) -> Result<(), Refusal> {
+            bits &= self.writable[word].load(Ordering::Acquire);
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                let at = self.base + (word * 64 + bit) * PAGE;
+                let left = (ALLOC_GRANULARITY - at % ALLOC_GRANULARITY) / PAGE;
+                let count = ((bits >> bit).trailing_ones() as usize).min(left);
+                let mut old = 0;
+                // SAFETY: only the committed writable pages in this view.
+                if unsafe { winapi::VirtualProtect(at as *mut c_void, count * PAGE, protection, &mut old) } == 0 {
+                    return Err(Refusal::Kernel(io::Error::last_os_error().raw_os_error().unwrap_or(0)));
+                }
+                bits &= !(((1u64 << count) - 1) << bit);
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) fn changed(base: usize, start: usize, end: usize, run: Run) {
+        let g = WATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reg) = g.iter().find(|reg| reg.base == base) {
+            reg.changed(start, end, run);
+        }
     }
 
     static WATCHES: Mutex<Vec<std::sync::Arc<WatchRegion>>> = Mutex::new(Vec::new());
@@ -1971,8 +2043,9 @@ pub mod dirty {
     static INSTALLED: OnceLock<Result<(), String>> = OnceLock::new();
     static UNPROTECTED: AtomicBool = AtomicBool::new(false);
 
-    // Lock-free fast-path pointer snapshot for VEH handler (max 32 watched regions).
-    const MAX_FAST: usize = 32;
+    // Only scan slots that have been used. Each graphics pool can own a watch.
+    const MAX_FAST: usize = 4096;
+    static USED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static FAST_SLOTS: [std::sync::atomic::AtomicUsize; MAX_FAST] =
         [const { std::sync::atomic::AtomicUsize::new(0) }; MAX_FAST];
 
@@ -1985,7 +2058,7 @@ pub mod dirty {
         }
         let addr = record.ExceptionInformation[1];
         let page = addr & !(PAGE - 1);
-        for slot in &FAST_SLOTS {
+        for slot in &FAST_SLOTS[..USED.load(Ordering::Acquire)] {
             let ptr = slot.load(Ordering::Acquire);
             if ptr == 0 {
                 continue;
@@ -1994,17 +2067,16 @@ pub mod dirty {
             let reg = unsafe { &*(ptr as *const WatchRegion) };
             if !reg.write_watch && page >= reg.base && page < reg.end {
                 let idx = (page - reg.base) / PAGE;
-                reg.bitmap[idx / 64].fetch_or(1u64 << (idx % 64), Ordering::Release);
-                let mut old = 0u32;
-                // SAFETY: unlocks the faulted page for writing after recording it dirty.
-                unsafe {
-                    winapi::VirtualProtect(
-                        page as *mut c_void,
-                        PAGE,
-                        winapi::PAGE_READWRITE,
-                        &mut old,
-                    );
+                let bit = 1u64 << (idx % 64);
+                if reg.writable[idx / 64].load(Ordering::Acquire) & bit == 0 {
+                    return false;
                 }
+                let mut old = 0u32;
+                // SAFETY: the page was writable before we armed the watch.
+                if unsafe { winapi::VirtualProtect(page as *mut c_void, PAGE, winapi::PAGE_READWRITE, &mut old) } == 0 {
+                    return false;
+                }
+                reg.bitmap[idx / 64].fetch_or(bit, Ordering::Release);
                 FAULTS_TAKEN.fetch_add(1, Ordering::Relaxed);
                 return true;
             }
@@ -2020,7 +2092,7 @@ pub mod dirty {
 
     pub fn forget_range(base: usize, end: usize) {
         let mut g = WATCHES.lock().unwrap_or_else(|e| e.into_inner());
-        for slot in &FAST_SLOTS {
+        for slot in &FAST_SLOTS[..USED.load(Ordering::Acquire)] {
             let ptr = slot.load(Ordering::Acquire);
             if ptr != 0 {
                 // SAFETY: region is pinned in `WATCHES`/`RETIRED`.
@@ -2035,39 +2107,48 @@ pub mod dirty {
         while i < g.len() {
             if g[i].base == base && g[i].end == end {
                 retired.push(g.swap_remove(i));
+                WATCH_COUNT.fetch_add(1, Ordering::Release);
             } else {
                 i += 1;
             }
         }
     }
 
-    pub fn watch(base: usize, _faults: Faults) -> Result<(), Refusal> {
-        let (res_range, write_watch) = transact(|t| {
-            let (&rbase, entry) = t.reservations.range(..=base).next_back()?;
-            (base < entry.end).then_some((rbase..entry.end, entry.write_watch))
-        })
-        .ok_or(Refusal::NotWatched)?;
-        if !write_watch {
-            ensure_installed().map_err(Refusal::Router)?;
-        }
-        let pages = (res_range.end - res_range.start).div_ceil(PAGE);
-        let words = if write_watch { 0 } else { pages.div_ceil(64) };
-        let reg = std::sync::Arc::new(WatchRegion {
-            base: res_range.start,
-            end: res_range.end,
-            write_watch,
-            bitmap: (0..words).map(|_| AtomicU64::new(0)).collect(),
-        });
-        if !write_watch {
-            let raw = std::sync::Arc::as_ptr(&reg) as usize;
-            if let Some(slot) = FAST_SLOTS.iter().find(|s| s.load(Ordering::Acquire) == 0) {
-                slot.store(raw, Ordering::Release);
+    pub fn watch(base: usize, faults: Faults) -> Result<(), Refusal> {
+        transact(|t| {
+            let entry = t.reservations.get_mut(&base).ok_or(Refusal::NotWatched)?;
+            if let Some(existing) = entry.watched {
+                return if existing == faults { Ok(()) } else { Err(Refusal::Watched(existing)) };
             }
-        }
-        let mut g = WATCHES.lock().unwrap_or_else(|e| e.into_inner());
-        g.push(reg);
-        WATCH_COUNT.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+            let write_watch = entry.write_watch;
+            if !write_watch {
+                ensure_installed().map_err(Refusal::Router)?;
+            }
+            let mut g = WATCHES.lock().unwrap_or_else(|e| e.into_inner());
+            let words = if write_watch { 0 } else { (entry.end - base).div_ceil(PAGE * 64) };
+            let reg = std::sync::Arc::new(WatchRegion {
+                base,
+                end: entry.end,
+                write_watch,
+                bitmap: (0..words).map(|_| AtomicU64::new(0)).collect(),
+                writable: (0..words).map(|_| AtomicU64::new(0)).collect(),
+            });
+            if !write_watch {
+                let slot = FAST_SLOTS.iter().position(|s| s.load(Ordering::Acquire) == 0)
+                    .ok_or(Refusal::NotAfforded { at: base })?;
+                for (&start, &run) in &entry.runs {
+                    if run.state == State::Committed {
+                        reg.changed(start, run.end, run);
+                    }
+                }
+                FAST_SLOTS[slot].store(std::sync::Arc::as_ptr(&reg) as usize, Ordering::Release);
+                USED.fetch_max(slot + 1, Ordering::Release);
+            }
+            g.push(reg);
+            entry.watched = Some(faults);
+            WATCH_COUNT.fetch_add(1, Ordering::Release);
+            Ok(())
+        })
     }
 
     pub fn method(at: usize) -> Option<Method> {
@@ -2079,17 +2160,30 @@ pub mod dirty {
         requests: &[(usize, usize)],
         accept: impl Fn(usize, u64) -> bool,
     ) -> Vec<DrainItem> {
-        let _ = accept;
-        requests
-            .iter()
-            .map(|&(at, end)| match drain(at, end.saturating_sub(at)) {
-                Ok((w, every)) => DrainItem::Ok {
-                    pages: w.pages,
-                    every,
-                },
+        if requests.is_empty() {
+            return Vec::new();
+        }
+        // Validate the entire run before consuming any bits. The feed uses
+        // Fallback to install new watches and to leave title-owned ones alone.
+        transact(|table| requests.iter().map(|&(at, end)| {
+            if at >= end || at % PAGE != 0 || end % PAGE != 0 {
+                return DrainItem::Fallback;
+            }
+            let mut cur = at;
+            while cur < end {
+                let Some((&base, entry)) = table.reservations.range(..=cur).next_back() else {
+                    return DrainItem::Fallback;
+                };
+                if entry.end <= cur || entry.watched != Some(Faults::Every) || !accept(base, entry.shell) {
+                    return DrainItem::Fallback;
+                }
+                cur = entry.end;
+            }
+            match drain(at, end - at) {
+                Ok((w, every)) => DrainItem::Ok { pages: w.pages, every },
                 Err(_) => DrainItem::Fallback,
-            })
-            .collect()
+            }
+        }).collect())
     }
 
     pub fn written(at: usize, len: usize, do_reset: bool, max: usize) -> Result<Written, Refusal> {
@@ -2100,12 +2194,14 @@ pub mod dirty {
         let end = at.saturating_add(len).next_multiple_of(PAGE);
         let g = WATCHES.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Written::default();
+        let mut covered = 0;
         for reg in g.iter() {
             if reg.end <= start || reg.base >= end {
                 continue;
             }
             let r_start = start.max(reg.base);
             let r_end = end.min(reg.end);
+            covered += r_end - r_start;
             if reg.write_watch {
                 let mut cur = r_start;
                 let flags = if do_reset {
@@ -2140,7 +2236,7 @@ pub mod dirty {
                         )
                     };
                     if rc != 0 {
-                        break;
+                        return Err(Refusal::Kernel(rc as i32));
                     }
                     if count == 0 {
                         break;
@@ -2186,35 +2282,30 @@ pub mod dirty {
                 } else {
                     reg.bitmap[w_idx].load(Ordering::Acquire) & mask
                 };
-                while bits != 0 {
+                let taken = bits;
+                while bits != 0 && (max == 0 || out.pages.len() < max) {
                     let bit = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
-                    let page_va = reg.base + (w_idx * 64 + bit) * PAGE;
-                    if max != 0 && out.pages.len() >= max {
-                        if do_reset {
-                            // Restore unconsumed bits so the next call observes them.
-                            let restore = bits | (1u64 << bit);
-                            reg.bitmap[w_idx].fetch_or(restore, Ordering::Release);
-                        }
-                        out.stopped = page_va;
-                        return Ok(out);
+                    out.pages.push(reg.base + (w_idx * 64 + bit) * PAGE);
+                }
+                if do_reset && taken != 0 {
+                    if let Err(why) = reg.protect_bits(w_idx, taken & !bits, winapi::PAGE_READONLY) {
+                        reg.bitmap[w_idx].fetch_or(taken, Ordering::Release);
+                        return Err(why);
                     }
-                    out.pages.push(page_va);
-                    if do_reset {
-                        let mut old = 0u32;
-                        // SAFETY: re-arms page write watch.
-                        unsafe {
-                            winapi::VirtualProtect(
-                                page_va as *mut c_void,
-                                PAGE,
-                                winapi::PAGE_READONLY,
-                                &mut old,
-                            );
-                        }
+                    if bits != 0 {
+                        reg.bitmap[w_idx].fetch_or(bits, Ordering::Release);
                     }
+                }
+                if bits != 0 {
+                    out.stopped = reg.base + (w_idx * 64 + bits.trailing_zeros() as usize) * PAGE;
+                    return Ok(out);
                 }
                 w_idx += 1;
             }
+        }
+        if covered != end - start {
+            return Err(Refusal::NotWatched);
         }
         Ok(out)
     }
@@ -2224,11 +2315,11 @@ pub mod dirty {
     }
 
     pub fn maybe_written(at: usize, len: usize) -> bool {
-        written(at, len, false, 1).is_ok_and(|w| !w.pages.is_empty())
+        !written(at, len, false, 1).is_ok_and(|w| w.pages.is_empty())
     }
 
     pub fn watches() -> u64 {
-        WATCH_COUNT.load(Ordering::Relaxed)
+        WATCH_COUNT.load(Ordering::Acquire)
     }
 
     pub fn faults_taken() -> u64 {
@@ -2252,16 +2343,6 @@ pub mod dirty {
                 }
                 continue;
             }
-            let mut old = 0u32;
-            // SAFETY: re-arms write-watch protection on committed VEH pages.
-            unsafe {
-                winapi::VirtualProtect(
-                    r_start as *mut c_void,
-                    r_end - r_start,
-                    winapi::PAGE_READONLY,
-                    &mut old,
-                );
-            }
             let lo = (r_start - reg.base) / PAGE;
             let hi = (r_end - reg.base) / PAGE;
             let mut w_idx = lo / 64;
@@ -2280,7 +2361,11 @@ pub mod dirty {
                     } else {
                         (1u64 << last_bit) - 1
                     };
-                reg.bitmap[w_idx].fetch_and(!mask, Ordering::AcqRel);
+                let pending = reg.bitmap[w_idx].fetch_and(!mask, Ordering::AcqRel) & mask;
+                if let Err(why) = reg.protect_bits(w_idx, pending, winapi::PAGE_READONLY) {
+                    reg.bitmap[w_idx].fetch_or(pending, Ordering::Release);
+                    return Err(why);
+                }
                 w_idx += 1;
             }
         }
@@ -2317,23 +2402,16 @@ pub mod dirty {
                     } else {
                         (1u64 << last_bit) - 1
                     };
+                let mask = mask & reg.writable[w_idx].load(Ordering::Acquire);
+                let _ = reg.protect_bits(w_idx, mask, winapi::PAGE_READWRITE);
                 reg.bitmap[w_idx].fetch_or(mask, Ordering::Release);
                 w_idx += 1;
-            }
-            let mut old = 0u32;
-            // SAFETY: opens watched pages as RW so host OS syscalls (ReadFile/recv) never fail.
-            unsafe {
-                winapi::VirtualProtect(
-                    (reg.base + lo * PAGE) as *mut c_void,
-                    (hi - lo) * PAGE,
-                    winapi::PAGE_READWRITE,
-                    &mut old,
-                );
             }
         }
         Opened { _pages: start..end }
     }
 
+    // Table::set_run already marks the new view in the mapping transaction.
     pub fn remapped(_at: usize, _len: usize) {}
 
     pub fn unprotected() -> bool {

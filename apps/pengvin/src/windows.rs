@@ -198,12 +198,27 @@ fn section_views() -> Result<()> {
         let refused = mem::map(base, BYTES, invalid, 0, Access::ReadWrite).is_err();
         mem::close(invalid).map_err(|e| anyhow!("rollback close: {e}"))?;
         ensure!(refused && !mem::readable(base, K64), "partial mapping survived a failed second view");
+        use pengvin_gpu::vk::feed::{Dirty, Watch, WatchRun, Written};
+        use mem::dirty::{self, DrainItem, Faults};
+        let mut feed = Dirty::new(Faults::Every);
         for n in [GRAIN + GRAIN / 2, BYTES] {
             mem::map_unpublished(base, n, store, 0, Access::ReadWrite)
                 .map_err(|e| anyhow!("graphics mapping {n:#x}: {e}"))?;
             mem::publish(base, n).map_err(|e| anyhow!("graphics publication: {e}"))?;
             ensure!(mem::readable(base, n) && mem::shown_bytes(store) == n, "incomplete graphics mapping");
             ensure!(n == BYTES || !mem::readable(base, n + 1), "padding is accessible");
+            // Use the same batched queries as a Vulkan submission. The first
+            // one installs the watch. A remap must also publish existing data.
+            let mut runs = [WatchRun::new(base as u64, (base + n) as u64)];
+            let mut poll = || {
+                let mut result = Written::Pages(Vec::new());
+                feed.written_batch(&mut runs, &mut |_, pages| result = pages);
+                result
+            };
+            let initial = poll();
+            ensure!(matches!(&initial, Written::Pages(p) if p.len() == n / mem::PAGE),
+                "graphics feed missed the initial view");
+            ensure!(poll() == Written::Pages(Vec::new()), "graphics feed repeated a clean view");
             for off in [GRAIN - 8, GRAIN, n - 8] {
                 // SAFETY: both views are live, writable, and owned by this single-threaded test.
                 unsafe {
@@ -212,6 +227,15 @@ fn section_views() -> Result<()> {
                         "graphics alias mismatch at {off:#x}");
                 }
             }
+            let rejected = dirty::drain_many(&[(base, base + n)], |_, _| false);
+            ensure!(matches!(&rejected[..], [DrainItem::Fallback]), "drained an unaccepted view");
+            let pages = [GRAIN - mem::PAGE, GRAIN, n - mem::PAGE].map(|off| (base + off) as u64);
+            ensure!(poll() == Written::Pages(pages.to_vec()), "missed writes across graphics views");
+            ensure!(poll() == Written::Pages(Vec::new()), "graphics feed failed to reset");
+            // SAFETY: same live view. Leave one more page open across unmap.
+            unsafe { (base as *mut u64).write_volatile(MARK) };
+            ensure!(poll() == Written::Pages(vec![base as u64]), "graphics watch did not re-arm");
+            unsafe { (base as *mut u64).write_volatile(!MARK) };
             mem::unmap(base, n).map_err(|e| anyhow!("graphics unmap: {e}"))?;
             ensure!(mem::shown_bytes(store) == 0 && !mem::readable(base, K64), "stale graphics alias");
         }
@@ -220,6 +244,7 @@ fn section_views() -> Result<()> {
         // SAFETY: all views above have been removed and the reservation is ours.
         ensure!(unsafe { winmem::VirtualFree(span, 0, winmem::MEM_RELEASE) } != 0, "graphics release failed");
         eprintln!("Windows graphics reservations / 3 + 4 MiB / rollback OK");
+        eprintln!("Windows graphics feed / first upload / write / re-arm / remap OK");
         mem::page_gone(store, 1).map_err(|e| anyhow!("unmap pool grain: {e}"))?;
         ensure!(!mem::readable(window + GRAIN, K64), "unmapped pool grain still readable");
         mem::page_back(store, 1, GRAIN as u64).map_err(|e| anyhow!("remap pool grain: {e}"))?;
