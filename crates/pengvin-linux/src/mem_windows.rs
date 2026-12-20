@@ -1982,11 +1982,48 @@ pub mod dirty {
         end: usize,
         write_watch: bool,
         bitmap: Vec<AtomicU64>,
+        // One bit per bitmap word. A zero summary skips 16 MiB of clean
+        // mappings without touching any of their page bits.
+        pending: Vec<AtomicU64>,
         // Only committed, logically read-write pages may be opened by the VEH.
         writable: Vec<AtomicU64>,
     }
 
     impl WatchRegion {
+        fn mark(&self, word: usize, bits: u64) {
+            if bits != 0 {
+                self.bitmap[word].fetch_or(bits, Ordering::Release);
+                self.pending[word / 64].fetch_or(1 << (word % 64), Ordering::Release);
+            }
+        }
+
+        fn take(&self, word: usize, mask: u64) -> u64 {
+            // Remove the hint first. A concurrent VEH marks the bits before
+            // publishing its hint, so it can leave a redundant hint but never
+            // a dirty page without one. Keep bits outside a partial drain.
+            let summary = &self.pending[word / 64];
+            let bit = 1 << (word % 64);
+            summary.fetch_and(!bit, Ordering::AcqRel);
+            let was = self.bitmap[word].fetch_and(!mask, Ordering::AcqRel);
+            if was & !mask != 0 {
+                summary.fetch_or(bit, Ordering::Release);
+            }
+            was & mask
+        }
+
+        fn next_word(&self, mut word: usize, end: usize) -> Option<usize> {
+            while word < end {
+                let index = word / 64;
+                let set = self.pending[index].load(Ordering::Acquire) & (!0u64 << (word % 64));
+                if set != 0 {
+                    let next = index * 64 + set.trailing_zeros() as usize;
+                    return (next < end).then_some(next);
+                }
+                word = (index + 1) * 64;
+            }
+            None
+        }
+
         fn changed(&self, start: usize, end: usize, run: Run) {
             let lo = (start - self.base) / PAGE;
             let hi = (end - self.base) / PAGE;
@@ -1998,14 +2035,54 @@ pub mod dirty {
                     self.writable[word].fetch_or(mask, Ordering::Release);
                     // The first drain must include writes made before the watch
                     // was installed, including a new view at an old address.
-                    self.bitmap[word].fetch_or(mask, Ordering::Release);
+                    self.mark(word, mask);
                 } else {
                     self.writable[word].fetch_and(!mask, Ordering::Release);
                     if run.state != State::Committed {
-                        self.bitmap[word].fetch_and(!mask, Ordering::Release);
+                        self.take(word, mask);
                     }
                 }
             }
+        }
+
+        // New mappings can be gigabytes long. Group their consecutive
+        // writable pages, splitting at actual Win32 view boundaries instead
+        // of issuing one VirtualProtect for every 64 KiB of a large view.
+        fn rearm(&self, pages: &[usize]) -> Result<(), Refusal> {
+            let writable = |page: usize| {
+                let index = (page - self.base) / PAGE;
+                self.writable[index / 64].load(Ordering::Acquire) & (1 << (index % 64)) != 0
+            };
+            let mut i = 0;
+            while i < pages.len() {
+                let mut at = pages[i];
+                i += 1;
+                if !writable(at) {
+                    continue;
+                }
+                let mut end = at + PAGE;
+                while i < pages.len() && pages[i] == end && writable(end) {
+                    end += PAGE;
+                    i += 1;
+                }
+                while at < end {
+                    let mut stop = end;
+                    if at / ALLOC_GRANULARITY != (end - 1) / ALLOC_GRANULARITY {
+                        let info = view_region(at).map_err(|_| Refusal::NotWatched)?;
+                        stop = end.min(info.BaseAddress as usize + info.RegionSize);
+                        if stop <= at || info.State != winapi::MEM_COMMIT {
+                            return Err(Refusal::NotWatched);
+                        }
+                    }
+                    let mut old = 0;
+                    // SAFETY: contiguous committed writable pages in one view.
+                    if unsafe { winapi::VirtualProtect(at as *mut c_void, stop - at, winapi::PAGE_READONLY, &mut old) } == 0 {
+                        return Err(Refusal::Kernel(io::Error::last_os_error().raw_os_error().unwrap_or(0)));
+                    }
+                    at = stop;
+                }
+            }
+            Ok(())
         }
 
         // Section views can be adjacent but VirtualProtect may not span two
@@ -2076,7 +2153,7 @@ pub mod dirty {
                 if unsafe { winapi::VirtualProtect(page as *mut c_void, PAGE, winapi::PAGE_READWRITE, &mut old) } == 0 {
                     return false;
                 }
-                reg.bitmap[idx / 64].fetch_or(bit, Ordering::Release);
+                reg.mark(idx / 64, bit);
                 FAULTS_TAKEN.fetch_add(1, Ordering::Relaxed);
                 return true;
             }
@@ -2106,7 +2183,7 @@ pub mod dirty {
         let mut i = 0;
         while i < g.len() {
             if g[i].base == base && g[i].end == end {
-                retired.push(g.swap_remove(i));
+                retired.push(g.remove(i));
                 WATCH_COUNT.fetch_add(1, Ordering::Release);
             } else {
                 i += 1;
@@ -2131,6 +2208,7 @@ pub mod dirty {
                 end: entry.end,
                 write_watch,
                 bitmap: (0..words).map(|_| AtomicU64::new(0)).collect(),
+                pending: (0..words.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
                 writable: (0..words).map(|_| AtomicU64::new(0)).collect(),
             });
             if !write_watch {
@@ -2144,7 +2222,10 @@ pub mod dirty {
                 FAST_SLOTS[slot].store(std::sync::Arc::as_ptr(&reg) as usize, Ordering::Release);
                 USED.fetch_max(slot + 1, Ordering::Release);
             }
-            g.push(reg);
+            // The feed consumes pages in ascending VA order even if the
+            // reservations were watched or recycled in a different order.
+            let pos = g.partition_point(|r| r.base < base);
+            g.insert(pos, reg);
             entry.watched = Some(faults);
             WATCH_COUNT.fetch_add(1, Ordering::Release);
             Ok(())
@@ -2195,10 +2276,8 @@ pub mod dirty {
         let g = WATCHES.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Written::default();
         let mut covered = 0;
-        for reg in g.iter() {
-            if reg.end <= start || reg.base >= end {
-                continue;
-            }
+        let first = g.partition_point(|r| r.end <= start);
+        for reg in g[first..].iter().take_while(|r| r.base < end) {
             let r_start = start.max(reg.base);
             let r_end = end.min(reg.end);
             covered += r_end - r_start;
@@ -2257,51 +2336,42 @@ pub mod dirty {
                 continue;
             }
 
-            // VEH atomic bitmap fast path: skip clean 64-page words and extract bits via tzcnt.
+            let first_page = out.pages.len();
             let lo = (r_start - reg.base) / PAGE;
             let hi = (r_end - reg.base) / PAGE;
-            let mut w_idx = lo / 64;
-            let w_end = hi.div_ceil(64);
-            while w_idx < w_end {
-                let first_bit = if w_idx == lo / 64 { lo % 64 } else { 0 };
-                let last_bit = if w_idx + 1 == w_end {
-                    let rem = hi % 64;
-                    if rem == 0 { 64 } else { rem }
-                } else {
-                    64
-                };
-                let lo_mask = !0u64 << first_bit;
-                let hi_mask = if last_bit == 64 {
-                    !0u64
-                } else {
-                    (1u64 << last_bit) - 1
-                };
-                let mask = lo_mask & hi_mask;
+            let mut next = lo / 64;
+            while let Some(w_idx) = reg.next_word(next, hi.div_ceil(64)) {
+                let first_bit = lo.saturating_sub(w_idx * 64);
+                let last_bit = (hi - w_idx * 64).min(64);
+                let mask = (!0u64 << first_bit) & (!0u64 >> (64 - last_bit));
                 let mut bits = if do_reset {
-                    reg.bitmap[w_idx].fetch_and(!mask, Ordering::AcqRel) & mask
+                    reg.take(w_idx, mask)
                 } else {
                     reg.bitmap[w_idx].load(Ordering::Acquire) & mask
                 };
-                let taken = bits;
                 while bits != 0 && (max == 0 || out.pages.len() < max) {
                     let bit = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
                     out.pages.push(reg.base + (w_idx * 64 + bit) * PAGE);
                 }
-                if do_reset && taken != 0 {
-                    if let Err(why) = reg.protect_bits(w_idx, taken & !bits, winapi::PAGE_READONLY) {
-                        reg.bitmap[w_idx].fetch_or(taken, Ordering::Release);
-                        return Err(why);
-                    }
-                    if bits != 0 {
-                        reg.bitmap[w_idx].fetch_or(bits, Ordering::Release);
-                    }
-                }
                 if bits != 0 {
+                    if do_reset {
+                        reg.mark(w_idx, bits);
+                    }
                     out.stopped = reg.base + (w_idx * 64 + bits.trailing_zeros() as usize) * PAGE;
-                    return Ok(out);
+                    break;
                 }
-                w_idx += 1;
+                next = w_idx + 1;
+            }
+            if do_reset && let Err(why) = reg.rearm(&out.pages[first_page..]) {
+                for &page in &out.pages[first_page..] {
+                    let index = (page - reg.base) / PAGE;
+                    reg.mark(index / 64, 1 << (index % 64));
+                }
+                return Err(why);
+            }
+            if out.stopped != 0 {
+                return Ok(out);
             }
         }
         if covered != end - start {
@@ -2315,7 +2385,33 @@ pub mod dirty {
     }
 
     pub fn maybe_written(at: usize, len: usize) -> bool {
-        !written(at, len, false, 1).is_ok_and(|w| w.pages.is_empty())
+        // Called for every cached view before every submission. Do not
+        // allocate a page list or reset bits merely to decide whether to drain.
+        let Some(end) = at.checked_add(len) else { return true };
+        let g = WATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cursor = at;
+        for reg in &g[g.partition_point(|r| r.end <= at)..] {
+            if cursor >= end {
+                break;
+            }
+            if reg.base > cursor || reg.write_watch {
+                return true;
+            }
+            let lo = (cursor - reg.base) / PAGE;
+            cursor = reg.end.min(end);
+            let hi = (cursor - reg.base).div_ceil(PAGE);
+            let mut next = lo / 64;
+            while let Some(word) = reg.next_word(next, hi.div_ceil(64)) {
+                let first = lo.saturating_sub(word * 64);
+                let last = (hi - word * 64).min(64);
+                let mask = (!0u64 << first) & (!0u64 >> (64 - last));
+                if reg.bitmap[word].load(Ordering::Acquire) & mask != 0 {
+                    return true;
+                }
+                next = word + 1;
+            }
+        }
+        cursor != end
     }
 
     pub fn watches() -> u64 {
@@ -2361,9 +2457,9 @@ pub mod dirty {
                     } else {
                         (1u64 << last_bit) - 1
                     };
-                let pending = reg.bitmap[w_idx].fetch_and(!mask, Ordering::AcqRel) & mask;
+                let pending = reg.take(w_idx, mask);
                 if let Err(why) = reg.protect_bits(w_idx, pending, winapi::PAGE_READONLY) {
-                    reg.bitmap[w_idx].fetch_or(pending, Ordering::Release);
+                    reg.mark(w_idx, pending);
                     return Err(why);
                 }
                 w_idx += 1;
@@ -2404,7 +2500,7 @@ pub mod dirty {
                     };
                 let mask = mask & reg.writable[w_idx].load(Ordering::Acquire);
                 let _ = reg.protect_bits(w_idx, mask, winapi::PAGE_READWRITE);
-                reg.bitmap[w_idx].fetch_or(mask, Ordering::Release);
+                reg.mark(w_idx, mask);
                 w_idx += 1;
             }
         }

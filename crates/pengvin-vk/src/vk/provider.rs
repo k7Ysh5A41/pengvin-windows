@@ -590,6 +590,10 @@ impl PoolWindow {
             self.mapped = end;
             self.backed
                 .resize_with((end / PAGE).div_ceil(64) as usize, Default::default);
+            // The pagefile section was created without SEC_RESERVE. Every
+            // page in the new view is committed. Publish the usable prefix
+            // together so the first upload can already read an entire run.
+            self.set_backed(pool, true);
             return;
         }
         pool_file_error("MapViewOfFile3", VK_ERROR_MEMORY_MAP_FAILED);
@@ -612,14 +616,14 @@ impl PoolWindow {
         }
     }
 
-    fn forget(&self, pool: &Pool) {
+    fn set_backed(&self, pool: &Pool, backed: bool) {
         let mut page = pool.start / PAGE;
         let end = (pool.start + pool.bytes).min(self.mapped) / PAGE;
         while page < end {
             let bits = &self.backed[(page / 64) as usize];
             let count = (64 - page % 64).min(end - page);
             let mask = (u64::MAX >> (64 - count)) << (page % 64);
-            bits.set(bits.get() & !mask);
+            bits.set(if backed { bits.get() | mask } else { bits.get() & !mask });
             page += count;
         }
     }
@@ -1265,7 +1269,7 @@ impl Ram {
         if let Some(window) = &told.window {
             #[cfg(windows)]
             window.unmap_pool(made);
-            window.forget(made);
+            window.set_backed(made, false);
         }
         told.pools.remove(&pool);
         told.last_pool.set(None);

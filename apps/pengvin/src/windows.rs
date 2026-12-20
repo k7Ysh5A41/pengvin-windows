@@ -235,6 +235,18 @@ fn section_views() -> Result<()> {
             // SAFETY: same live view. Leave one more page open across unmap.
             unsafe { (base as *mut u64).write_volatile(MARK) };
             ensure!(poll() == Written::Pages(vec![base as u64]), "graphics watch did not re-arm");
+            // Resetting a subrange must preserve other bits in the same word.
+            let third = base + 2 * mem::PAGE;
+            // SAFETY: both pages are inside the same live graphics view.
+            unsafe {
+                (base as *mut u64).write_volatile(!MARK);
+                (third as *mut u64).write_volatile(MARK);
+            }
+            let first = dirty::written(base, mem::PAGE, true, 0)
+                .map_err(|e| anyhow!("partial graphics reset: {e}"))?;
+            ensure!(first.pages == [base] && !dirty::maybe_written(base, mem::PAGE)
+                && dirty::maybe_written(third, mem::PAGE), "partial reset lost a page");
+            ensure!(poll() == Written::Pages(vec![third as u64]), "partial reset changed the feed");
             unsafe { (base as *mut u64).write_volatile(!MARK) };
             mem::unmap(base, n).map_err(|e| anyhow!("graphics unmap: {e}"))?;
             ensure!(mem::shown_bytes(store) == 0 && !mem::readable(base, K64), "stale graphics alias");
@@ -243,6 +255,37 @@ fn section_views() -> Result<()> {
         ensure!(mem::readable(base, BYTES), "graphics fallback is inaccessible");
         // SAFETY: all views above have been removed and the reservation is ours.
         ensure!(unsafe { winmem::VirtualFree(span, 0, winmem::MEM_RELEASE) } != 0, "graphics release failed");
+        // Register adjacent regions backwards. The first spans a complete
+        // 16 MiB summary word and part of a second, with only its tail dirty.
+        const LEFT: usize = (16 << 20) + K64;
+        const TOTAL: usize = LEFT + K64;
+        let low = mem::reserve(Place::Anywhere, TOTAL, K64, Owner::Ours)
+            .map_err(|e| anyhow!("sparse reservation: {e}"))?;
+        let high = low + LEFT;
+        mem::transact(|t| t.split(low..high)).map_err(|e| anyhow!("split watches: {e}"))?;
+        for (at, len) in [(high, K64), (low, LEFT)] {
+            mem::commit(at, len, Access::ReadWrite).map_err(|e| anyhow!("watch commit: {e}"))?;
+            dirty::watch(at, Faults::Every).map_err(|e| anyhow!("sparse watch: {e}"))?;
+        }
+        let initial = dirty::written(low, TOTAL, true, 0).map_err(|e| anyhow!("initial drain: {e}"))?;
+        ensure!(initial.pages.len() == TOTAL / mem::PAGE && !dirty::maybe_written(low, TOTAL),
+            "initial drain of adjacent watches failed");
+        let tail = high - mem::PAGE;
+        // SAFETY: the probe owns both committed regions until release.
+        unsafe {
+            (high as *mut u64).write_volatile(MARK);
+            (tail as *mut u64).write_volatile(!MARK);
+        }
+        ensure!(!dirty::maybe_written(low, tail - low) && dirty::maybe_written(low, LEFT),
+            "sparse scan missed the last page");
+        let limited = dirty::written(low, TOTAL, true, 1).map_err(|e| anyhow!("limited drain: {e}"))?;
+        ensure!(limited.pages == [tail] && limited.stopped == high, "out-of-order page drain");
+        let rest = dirty::written(low, TOTAL, true, 0).map_err(|e| anyhow!("remaining drain: {e}"))?;
+        ensure!(rest.pages == [high] && !dirty::maybe_written(low, TOTAL), "lost remaining page");
+        for at in [high, low] {
+            mem::release(at).map_err(|e| anyhow!("release sparse watch: {e}"))?;
+        }
+        eprintln!("Windows graphics feed / sparse scan / partial reset OK");
         eprintln!("Windows graphics reservations / 3 + 4 MiB / rollback OK");
         eprintln!("Windows graphics feed / first upload / write / re-arm / remap OK");
         mem::page_gone(store, 1).map_err(|e| anyhow!("unmap pool grain: {e}"))?;
@@ -452,26 +495,39 @@ fn game_folder(exe: &Path, arg: Option<PathBuf>) -> Result<PathBuf> {
     Err(anyhow!("在程序目录、game 子目录和上一级目录均未找到 {GAME_EXE}。也可将游戏文件拖到 pengvin.exe 上。"))
 }
 
-/// One diagnostic if game startup has not reached the first frame.
-/// Do not suspend any threads or treat slow loading as a failure.
+/// Sample slow startup without suspending the game or acquiring renderer locks.
 pub fn watch_startup() {
     use std::time::Duration;
     let main = pengvin_linux::thread::tid();
     let _ = std::thread::Builder::new().name("startup check".into()).spawn(move || {
-        std::thread::sleep(Duration::from_secs(15));
-        let (resumed, parked) = pengvin_win32::thread::startup_counts();
-        let frames = pengvin_gpu::frames_begun();
-        if frames != 0 {
-            eprintln!("Windows startup: frames={frames} resumed={resumed} parked={parked}");
-            return;
-        }
-        eprintln!("游戏尚未开始第一帧，正在记录线程等待状态。程序会继续运行。");
-        let waits = pengvin_linux::wait::standing(Duration::from_secs(1));
-        eprintln!("Windows startup: 15 s, frame=0 main_tid={main} resumed={resumed} parked={parked} waits={}", waits.len());
-        let prefix = format!("tid {main} ");
-        for (i, line) in waits.iter().enumerate() {
-            if i < 16 || line.starts_with(&prefix) {
-                eprintln!("Windows wait: {line}");
+        let mut previous = None;
+        let mut last_wait = None;
+        for seconds in (15..=60).step_by(5) {
+            std::thread::sleep(Duration::from_secs(if seconds == 15 { 15 } else { 5 }));
+            let frames = pengvin_gpu::frames_begun();
+            if frames >= 120 {
+                return;
+            }
+            let presents = pengvin_gpu::presents();
+            let faults = pengvin_linux::mem::dirty::faults_taken();
+            let feed = pengvin_gpu::vk::feed::windows_progress::snapshot();
+            eprintln!("Windows loading: {seconds} s frames={frames} presents={presents} write_faults={faults} {feed}");
+            let stalled = previous.replace(frames) == Some(frames);
+            if last_wait == Some(frames) || (!stalled && frames != 0) {
+                continue;
+            }
+            last_wait = Some(frames);
+            let waits = pengvin_linux::wait::standing(Duration::from_secs(1));
+            if frames == 0 && seconds == 15 {
+                let (resumed, parked) = pengvin_win32::thread::startup_counts();
+                eprintln!("游戏尚未开始第一帧，正在记录线程等待状态。程序会继续运行。");
+                eprintln!("Windows startup: 15 s, frame=0 main_tid={main} resumed={resumed} parked={parked} waits={}", waits.len());
+            }
+            let prefix = format!("tid {main} ");
+            for (i, line) in waits.iter().enumerate() {
+                if (frames == 0 && i < 16) || line.starts_with(&prefix) {
+                    eprintln!("Windows wait: {line}");
+                }
             }
         }
     });

@@ -22,6 +22,48 @@ pub use card::{On, VkCopies};
 use shadows::{FxHashMap, HolderBlockCache, Shadows};
 pub use watch::Dirty;
 
+// A stalled flush may still hold the feed lock. Sample only independent
+// counters on the Windows startup thread, including during a driver call.
+#[cfg(windows)]
+pub mod windows_progress {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static PHASE: AtomicU64 = AtomicU64::new(0);
+    static SCANS: AtomicU64 = AtomicU64::new(0);
+    static PAGES: AtomicU64 = AtomicU64::new(0);
+    static UNWATCHED: AtomicU64 = AtomicU64::new(0);
+    static COPIES: AtomicU64 = AtomicU64::new(0);
+    static RETRIES: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) enum Phase { Idle, Scan, Reserve, Stage, Lanes, Send, Record }
+
+    pub(super) fn phase(value: Phase) {
+        PHASE.store(value as u64, Relaxed);
+    }
+
+    pub(super) fn planned(count: usize, unwatched: u64) {
+        SCANS.fetch_add(1, Relaxed);
+        PAGES.fetch_add(count as u64, Relaxed);
+        UNWATCHED.fetch_add(unwatched, Relaxed);
+    }
+
+    pub(super) fn sent() {
+        COPIES.fetch_add(1, Relaxed);
+        phase(Phase::Record);
+    }
+
+    pub(super) fn retry() {
+        RETRIES.fetch_add(1, Relaxed);
+    }
+
+    pub fn snapshot() -> String {
+        let phase = ["idle", "scan", "reserve", "stage", "lanes", "send", "record"];
+        format!("feed={} scans={} planned_pages={} unwatched={} copies={} ring_waits={}",
+            phase[PHASE.load(Relaxed) as usize], SCANS.load(Relaxed), PAGES.load(Relaxed),
+            UNWATCHED.load(Relaxed), COPIES.load(Relaxed), RETRIES.load(Relaxed))
+    }
+}
+
 pub const PAGE: u64 = pengvin_linux::mem::PAGE as u64;
 
 const MAX_REGIONS: usize = 65536;
@@ -3457,9 +3499,13 @@ impl<C: Copies, W: Watch> Feed<C, W> {
         lanes: Lanes<'_>,
         held: Held<'_>,
     ) -> Result<Flushed, VkResult> {
+        #[cfg(windows)]
+        use windows_progress::{phase, Phase};
         struct FlushTimer(Option<u64>);
         impl Drop for FlushTimer {
             fn drop(&mut self) {
+                #[cfg(windows)]
+                phase(Phase::Idle);
                 crate::light::Counter::FeedHost.since(self.0);
             }
         }
@@ -3467,6 +3513,8 @@ impl<C: Copies, W: Watch> Feed<C, W> {
         let _flushing = pengvin_probe::span!("feed: title memory goes to the card");
         let mut inner = self.inner();
         let _timer = FlushTimer(crate::light::start());
+        #[cfg(windows)]
+        phase(Phase::Scan);
         let (mut changes, bind) = changes();
         let Inner {
             copies,
@@ -3512,6 +3560,8 @@ impl<C: Copies, W: Watch> Feed<C, W> {
                 )
             });
         }
+        #[cfg(windows)]
+        windows_progress::planned(planned.work.len(), planned.unwatched_ranges);
         let budget = copies.budget();
         let mut behind: Option<Vec<(VkSemaphore, u64)>> = None;
         let mut sent_any = false;
@@ -3530,6 +3580,8 @@ impl<C: Copies, W: Watch> Feed<C, W> {
                 .saturating_sub(first)
                 .saturating_mul(PAGE as usize);
             let want = budget.min(rem_bytes).max(PAGE as usize);
+            #[cfg(windows)]
+            phase(Phase::Reserve);
             let (direct_at, batch_budget) = match copies.reserve_direct(want, PAGE as usize) {
                 Ok(Some((at, ptr, avail))) => {
                     scratch.batch.set_direct(ptr, avail);
@@ -3541,6 +3593,8 @@ impl<C: Copies, W: Watch> Feed<C, W> {
                     return Err(result);
                 }
             };
+            #[cfg(windows)]
+            phase(Phase::Stage);
             let mut staged = Ok(first);
             let asked = pengvin_probe::now();
             {
@@ -3571,6 +3625,8 @@ impl<C: Copies, W: Watch> Feed<C, W> {
                 continue;
             }
             if behind.is_none() {
+                #[cfg(windows)]
+                phase(Phase::Lanes);
                 match lanes() {
                     Ok(points) => behind = Some(points),
                     Err(result) => {
@@ -3586,6 +3642,8 @@ impl<C: Copies, W: Watch> Feed<C, W> {
                 waits.push((self.clock, *value));
             }
             let staged_len = batch.staged_len() as u64;
+            #[cfg(windows)]
+            phase(Phase::Send);
             let sent = {
                 let _sending = pengvin_probe::span!("feed: a batch of pages is sent");
                 match direct_at {
@@ -3609,6 +3667,8 @@ impl<C: Copies, W: Watch> Feed<C, W> {
             match sent {
                 Ok(SendResult::Ok) => {}
                 Ok(SendResult::Wait(sem, val)) => {
+                    #[cfg(windows)]
+                    windows_progress::retry();
                     pages.retry_in_place(batch);
                     pages.unsent(&planned.work[first..]);
                     return Ok(Flushed::Wait(sem, val));
@@ -3621,6 +3681,8 @@ impl<C: Copies, W: Watch> Feed<C, W> {
             }
             *value += 1;
             self.last.store(*value, Ordering::Release);
+            #[cfg(windows)]
+            windows_progress::sent();
             pages.counts.copies += 1;
             sent_any = true;
             if staged_len != 0 {
