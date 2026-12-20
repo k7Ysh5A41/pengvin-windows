@@ -47,6 +47,7 @@ pub mod window;
 #[path = "window_windows.rs"]
 pub mod window;
 pub mod winmem;
+mod winsock_ordinals;
 #[cfg(not(windows))]
 pub mod winsock;
 #[cfg(windows)]

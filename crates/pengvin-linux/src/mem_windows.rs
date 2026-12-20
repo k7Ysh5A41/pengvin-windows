@@ -1168,7 +1168,7 @@ pub fn protect(at: usize, len: usize, access: Access) -> Result<Access, Refused>
             && end <= entry.end
             && let Some((_, &run)) = entry.runs.range(..=at).next_back()
         {
-            t.set_run(base, at, end, Run { access, ..run });
+            t.set_run(base, at, end, Run { end, access, ..run });
         }
     });
     Ok(Access::from_win(old))

@@ -195,6 +195,12 @@ pub fn resolve(dll: &str, name: &str) -> Option<usize> {
     if !dll.eq_ignore_ascii_case("ws2_32.dll") && !dll.eq_ignore_ascii_case("wsock32.dll") {
         return None;
     }
+    let name = match name.strip_prefix('#') {
+        Some(ordinal) if dll.eq_ignore_ascii_case("ws2_32.dll") =>
+            crate::winsock_ordinals::ordinal_name(ordinal)?,
+        Some(_) => return None,
+        None => name,
+    };
     let real = proc_addr(name)?;
     match name {
         "connect" => {

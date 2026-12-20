@@ -1137,41 +1137,9 @@ pub(crate) unsafe extern "win64" fn freeaddrinfo(mut info: *mut AddrInfo) {
     }
 }
 
-fn ordinal_name(ordinal: &str) -> Option<&'static str> {
-    Some(match ordinal.parse::<u16>().ok()? {
-        1 => "accept",
-        2 => "bind",
-        3 => "closesocket",
-        4 => "connect",
-        5 => "getpeername",
-        6 => "getsockname",
-        7 => "getsockopt",
-        9 => "htons",
-        10 => "ioctlsocket",
-        11 => "inet_addr",
-        13 => "listen",
-        16 => "recv",
-        17 => "recvfrom",
-        18 => "select",
-        19 => "send",
-        20 => "sendto",
-        21 => "setsockopt",
-        22 => "shutdown",
-        23 => "socket",
-        52 => "gethostbyname",
-        57 => "gethostname",
-        111 => "WSAGetLastError",
-        112 => "WSASetLastError",
-        115 => "WSAStartup",
-        116 => "WSACleanup",
-        151 => "__WSAFDIsSet",
-        _ => return None,
-    })
-}
-
 pub fn resolve(dll: &str, name: &str) -> Option<usize> {
     let name = match name.strip_prefix('#') {
-        Some(ordinal) if dll.eq_ignore_ascii_case("ws2_32.dll") => ordinal_name(ordinal)?,
+        Some(ordinal) if dll.eq_ignore_ascii_case("ws2_32.dll") => crate::winsock_ordinals::ordinal_name(ordinal)?,
         _ => name,
     };
     Some(match name {

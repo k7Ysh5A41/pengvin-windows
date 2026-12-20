@@ -69,6 +69,8 @@ pub mod weather;
 mod x86_decode;
 
 mod native_loader;
+#[cfg(windows)]
+pub use native_loader::check_windows_image;
 pub mod teb_peb;
 mod seh;
 pub use seh::dispatch::title_callers;

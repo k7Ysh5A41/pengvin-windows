@@ -854,40 +854,111 @@ fn map_image_at_base(_data: &[u8], info: &ImageInfo, pe: &PeFile64<'_>) -> Resul
 }
 
 fn apply_section_protections(base: *mut u8, info: &ImageInfo, header_size: usize) -> Result<()> {
-    let base_addr = base as usize;
+    protect_image(base as usize, info.size_of_image as usize, header_size, &info.sections)
+}
 
-    if header_size > 0 {
-        let old = mem::protect(base_addr, header_size, Access::Read)
-            .map_err(|why| anyhow::anyhow!("mem::protect failed for headers: {why}"))?;
-        if old == Access::None {
-            bail!("headers were not committed");
-        }
+// SizeOfHeaders is file-aligned and VirtualSize is byte-granular. The memory
+// table requires complete pages. Merge sections sharing a page before changing
+// permissions, and never round a range beyond the committed image.
+fn protect_image(base: usize, size: usize, headers: usize, sections: &[pengvin_pe::SectionInfo]) -> Result<()> {
+    const PAGE: usize = mem::PAGE;
+    const READ: u8 = 1;
+    const WRITE: u8 = 2;
+    const EXECUTE: u8 = 4;
+    if size == 0 || headers > size || base % PAGE != 0 {
+        bail!("invalid image layout (base={base:#x}, size={size:#x}, headers={headers:#x})");
     }
-
-    for section in &info.sections {
-        let section_va = base_addr + section.rva as usize;
-        let size = section.virtual_size as usize;
-        if size == 0 {
+    let mut pages = vec![0u8; size.div_ceil(PAGE)];
+    pages[..headers.div_ceil(PAGE)].fill(READ);
+    for section in sections {
+        if section.virtual_size == 0 {
             continue;
         }
-
-        let prot = match section.characteristics {
-            c if c & 0x20000000 != 0 && c & 0x80000000 != 0 => Access::ReadWriteExecute, // EXECUTE | WRITE
-            c if c & 0x20000000 != 0 => Access::ReadExecute, // EXECUTE
-            c if c & 0x80000000 != 0 => Access::ReadWrite,   // WRITE
-            _ => Access::Read,                                // READ-only
-        };
-
-        let old = mem::protect(section_va, size, prot)
-            .map_err(|why| {
-            anyhow::anyhow!("mem::protect failed for section {}: {why}", section.name)
-        })?;
-
-        if old == Access::None {
-            bail!("section {} was not committed", section.name);
+        let start = section.rva as usize;
+        let end = start.checked_add(section.virtual_size as usize)
+            .filter(|&end| end <= size)
+            .with_context(|| format!("section {} exceeds the mapped image", section.name))?;
+        let mut bits = READ;
+        if section.characteristics & 0x8000_0000 != 0 {
+            bits |= WRITE;
+        }
+        if section.characteristics & 0x2000_0000 != 0 {
+            bits |= EXECUTE;
+        }
+        for page in &mut pages[start / PAGE..end.div_ceil(PAGE)] {
+            *page |= bits;
         }
     }
+    let mut first = 0;
+    while first < pages.len() {
+        let flags = pages[first];
+        let mut end = first + 1;
+        while end < pages.len() && pages[end] == flags {
+            end += 1;
+        }
+        if flags != 0 {
+            let access = match (flags & WRITE != 0, flags & EXECUTE != 0) {
+                (false, false) => Access::Read,
+                (false, true) => Access::ReadExecute,
+                (true, false) => Access::ReadWrite,
+                (true, true) => Access::ReadWriteExecute,
+            };
+            let at = base.checked_add(first * PAGE).context("image address overflow")?;
+            let len = (end - first) * PAGE;
+            let old = mem::protect(at, len, access)
+                .map_err(|e| anyhow::anyhow!("protect image {at:#x}+{len:#x} as {access:?}: {e}"))?;
+            if old == Access::None {
+                bail!("uncommitted image range {at:#x}+{len:#x}");
+            }
+        }
+        first = end;
+    }
+    Ok(())
+}
 
+/// Exercise the actual protection and import paths without loading a game.
+#[cfg(windows)]
+pub fn check_windows_image() -> Result<()> {
+    use mem::PAGE;
+    let base = mem::reserve(Place::Anywhere, IMAGE_GRANULARITY, IMAGE_GRANULARITY, Owner::Image)
+        .map_err(|e| anyhow::anyhow!("image reserve: {e}"))?;
+    let test = (|| -> Result<()> {
+        mem::commit(base, 4 * PAGE, Access::ReadWrite)
+            .map_err(|e| anyhow::anyhow!("image commit: {e}"))?;
+        let section = |rva, virtual_size, characteristics| pengvin_pe::SectionInfo {
+            name: "self-test".into(), rva, virtual_size, characteristics, file_offset: 0, file_size: 0,
+        };
+        let sections = [section(0x1000, 0x1043, 0x6000_0000), section(0x3000, 0x123, 0xc000_0000)];
+        protect_image(base, 4 * PAGE, 0x400, &sections)?;
+        for (page, expected) in [Access::Read, Access::ReadExecute, Access::ReadExecute, Access::ReadWrite]
+            .into_iter().enumerate()
+        {
+            let region = mem::query(base + page * PAGE).context("missing image page")?;
+            if region.access != expected || region.run.end > base + 4 * PAGE {
+                bail!("incorrect image page {page} protection or extent");
+            }
+        }
+        if protect_image(base, 4 * PAGE, 0x400, &[section(0x3fff, 2, 0)]).is_ok() {
+            bail!("accepted a section past the end of the image");
+        }
+        Ok(())
+    })();
+    let released = mem::release(base);
+    test?;
+    released.map_err(|e| anyhow::anyhow!("image release: {e}"))?;
+    let ordinals = [111, 115, 151, 1, 2, 3, 4, 52, 57, 6, 7, 9, 11, 10, 13, 16, 17, 18, 19, 20, 21, 22, 23];
+    let export = |name: &str| crate::iat_resolver::slice_export("WS2_32.dll", name);
+    for id in ordinals {
+        if export(&format!("#{id}")).is_none() {
+            bail!("missing Winsock import #{id}");
+        }
+    }
+    for (id, name) in [("#4", "connect"), ("#20", "sendto"), ("#115", "WSAStartup")] {
+        if export(id) != export(name) {
+            bail!("Winsock {id} and {name} use different handlers");
+        }
+    }
+    eprintln!("PE page protections OK, Winsock imports {0}/{0}", ordinals.len());
     Ok(())
 }
 

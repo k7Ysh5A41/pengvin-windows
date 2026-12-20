@@ -107,6 +107,7 @@ pub fn check(cpu_only: bool) -> Result<()> {
     round_trip().context("process handoff")?;
     eprintln!("[2/5] Windows title address range / 64 KiB");
     memory().context("title memory")?;
+    pengvin_loader::check_windows_image().context("PE image and Winsock")?;
     if cpu_only {
         eprintln!("OK (graphics skipped)");
         return Ok(());
