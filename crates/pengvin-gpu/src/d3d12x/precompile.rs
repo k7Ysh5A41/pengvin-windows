@@ -18,6 +18,8 @@ use super::pipeline::{self, Built, PipelineState, ShippedGraphics, Targets};
 use super::shipped::Shipped;
 use crate::vk::host::PrecompileBuckets;
 
+#[cfg(any(windows, test))]
+mod amd;
 mod graphics;
 pub(super) mod smart;
 #[cfg(windows)]
@@ -1344,9 +1346,12 @@ struct JobMeta {
     stages: [Option<StageKey>; 3],
 }
 
-// Admit at most one very large estimate at a time; keep smaller jobs
-// moving while that worker holds the bucket. Within each tier, start
-// with short stages. The real SPIR-V size is checked at the driver gate.
+// Within each tier start with short stages. The real SPIR-V size and
+// current memory headroom are checked again before taking a driver slot.
+fn amd_charge(budget: usize, paired: bool) -> usize {
+    if paired { (budget / 2).max(1) } else { budget }
+}
+
 fn amd_schedule(mut meta: JobMeta, words: usize) -> JobMeta {
     let weight = words.max(meta.weight);
     meta.bucket = if weight >= 64 * 1024 { 2 } else { 0 };
@@ -4488,6 +4493,11 @@ fn process_rss_bytes() -> Option<u64> {
 
 #[cfg(windows)]
 pub fn available_ram_bytes() -> Option<u64> {
+    windows_memory().map(|(ram, _)| ram)
+}
+
+#[cfg(windows)]
+fn windows_memory() -> Option<(u64, u64)> {
     #[repr(C)]
     struct MemoryStatusEx {
         dw_length: u32,
@@ -4515,7 +4525,7 @@ pub fn available_ram_bytes() -> Option<u64> {
         ull_avail_extended_virtual: 0,
     };
     if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
-        Some(status.ull_avail_phys)
+        Some((status.ull_avail_phys, status.ull_avail_page_file))
     } else {
         None
     }
@@ -4781,6 +4791,12 @@ pub fn run(
     // other driver's memory charges or thread caps.
     let amd_helpers = cfg!(windows) && !first_uses_only && !smart && vk.keeps_objects()
         && vk.ctx.vendor_id == 0x1002 && vk.ctx.host().descriptors() == crate::vk::host::Descriptors::Indexed;
+    #[cfg(windows)]
+    let _driver_pass = amd_helpers.then(|| windows::driver::Pass::start(&mut note));
+    #[cfg(windows)]
+    let paired = windows::driver::paired();
+    #[cfg(not(windows))]
+    let paired = false;
     let mix = cfg!(windows) && policy.precompile_buckets.is_none() && pool_workers > 1;
     let buckets = if mix {
         crate::vk::host::CompilePolicy::bounded().precompile_buckets
@@ -4866,7 +4882,7 @@ pub fn run(
                 .collect();
             let mut queue = Scheduler::new(
                 &bucketed_items,
-                if mix && amd_helpers { [0, 0, mem_budget_mb] } else if mix { [0; 3] } else { buckets.bucket_mb },
+                if mix && amd_helpers { [0, 0, amd_charge(mem_budget_mb, paired)] } else if mix { [0; 3] } else { buckets.bucket_mb },
                 mem_budget_mb,
                 mem_budget_mb,
                 |(job, words, _)| {
@@ -4957,8 +4973,6 @@ pub fn run(
     #[cfg(windows)]
     meter.report("plan", 0, &mut note);
     let mut sampled = Instant::now();
-    #[cfg(windows)]
-    let _driver_pass = amd_helpers.then(|| windows::driver::Pass::start(&mut note));
     #[cfg(windows)]
     let check_driver = || -> Result<(), String> {
         if let Some(why) = windows::driver::failure() {
@@ -6402,6 +6416,28 @@ mod stable_id_tests {
         for dispatched in [b, c, d] {
             sched.finish(&dispatched, true);
         }
+        assert!(matches!(next(), Next::Done));
+    }
+
+    #[test]
+    fn amd_paired_queue_can_dispatch_a_second_independent_large_job() {
+        let sem = HeavySemaphore::new(16);
+        let items = [(0, 751_265), (0, 813_614), (0, 878_153)];
+        let budget = 27_251;
+        let mut sched = Scheduler::new(
+            &items, [0, 0, amd_charge(budget, true)], budget, budget,
+            |words| amd_schedule(JobMeta { weight: 0, bucket: 0, stages: [None; 3] }, words),
+            |_| Kind::Heavy(0),
+        );
+        sched.mix = true;
+        let next = || sched.next(&mut sched.state.lock().unwrap(), &sem);
+        let Next::Item(a) = next() else { panic!("first large job missing") };
+        let Next::Item(b) = next() else { panic!("second large job missing") };
+        assert!(matches!(next(), Next::Wait));
+        sched.finish(&b, true);
+        let Next::Item(c) = next() else { panic!("free slot was not reused") };
+        sched.finish(&a, true);
+        sched.finish(&c, true);
         assert!(matches!(next(), Next::Done));
     }
 

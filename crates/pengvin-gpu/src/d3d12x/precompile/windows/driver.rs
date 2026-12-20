@@ -1,12 +1,13 @@
 //! The 16 CPU workers share a small number of driver processes. An
 //! interrupted request must never replay in the process holding the cache.
+use super::super::amd;
 use std::io::{self, Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::d3d12x::backend::{IndexedCompiler, ShaderCode, ShaderObjectDesc, VkBackend};
@@ -17,11 +18,20 @@ pub const DRIVER_COMMAND: &str = "--windows-shader-worker";
 const MAX_BYTES: usize = 64 << 20;
 const HELLO: &[u8; 4] = b"PVD1";
 
-// One Pass per step process. Both large and small requests use a pipe
-// lock *before* the gate, so at most two threads queue for the gate.
-// Never hold PROCESSES while waiting for the driver to compile.
+// One Pass per step process. Never hold PROCESSES during compilation.
 static PIPES: [Mutex<Option<Pipe>>; 2] = [const { Mutex::new(None) }; 2];
-static GATE: RwLock<()> = RwLock::new(());
+static SLOTS: LazyLock<amd::Slots> = LazyLock::new(amd::Slots::default);
+static PAIRED: AtomicBool = AtomicBool::new(false);
+static OVERLAPS: AtomicUsize = AtomicUsize::new(0);
+
+fn requested() -> bool {
+    std::env::var_os("PENGVIN_WIN10_PARALLEL").is_some_and(|v| v == "1")
+}
+
+pub(in crate::d3d12x::precompile) fn paired() -> bool {
+    PAIRED.load(Ordering::Acquire)
+}
+
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static FAILED: OnceLock<String> = OnceLock::new();
 static QUEUED: AtomicUsize = AtomicUsize::new(0);
@@ -37,9 +47,13 @@ impl Pass {
                 note(&format!("Windows Display 4101 watch unavailable: {e}"));
             })
             .ok();
+        // Do not relax the default if display reset monitoring is unavailable.
+        let parallel = requested() && watch.is_some();
+        PAIRED.store(parallel, Ordering::Release);
         ACTIVE.store(true, Ordering::Release);
         note(&format!(
-            "Windows AMD shader helpers: 2 shared compilers, large stages exclusive, Display 4101 watch={}",
+            "Windows AMD shader helpers: 2 shared compilers, large_mode={}, Display 4101 watch={}",
+            if parallel { "paired" } else { "exclusive" },
             watch.is_some()
         ));
         Self { _watch: watch }
@@ -52,6 +66,7 @@ impl Drop for Pass {
             drop(slot.lock().unwrap_or_else(|e| e.into_inner()).take());
         }
         ACTIVE.store(false, Ordering::Release);
+        PAIRED.store(false, Ordering::Release);
     }
 }
 
@@ -114,10 +129,11 @@ pub(super) fn cpu_time() -> Duration {
 pub(super) fn stats() -> String {
     let processes = PROCESSES.lock().unwrap_or_else(|e| e.into_inner());
     let mut text = format!(
-        "helpers={} imported={} driver_queue={}",
+        "helpers={} imported={} driver_queue={} large_overlaps={}",
         processes.len(),
         IMPORTS.load(Ordering::Relaxed),
-        QUEUED.load(Ordering::Relaxed)
+        QUEUED.load(Ordering::Relaxed),
+        OVERLAPS.load(Ordering::Relaxed)
     );
     for process in processes.iter() {
         if let Some((start, stage, words)) = process.stage {
@@ -269,24 +285,12 @@ impl Drop for Pipe {
     }
 }
 
-// The second slot is for small jobs only. An exclusive request runs
-// without another SPIR-V compile or helper binary import in progress.
-fn run_limited<T>(large: bool, run: impl FnOnce(&mut Option<Pipe>) -> T) -> T {
+fn run_limited<T>(alone: bool, run: impl FnOnce(&mut Option<Pipe>) -> T) -> T {
     let waiting = super::active(&QUEUED);
-    if large {
-        let mut pipe = PIPES[0].lock().unwrap_or_else(|e| e.into_inner());
-        let _exclusive = GATE.write().unwrap_or_else(|e| e.into_inner());
-        drop(waiting);
-        run(&mut pipe)
-    } else {
-        let mut pipe = PIPES[1]
-            .try_lock()
-            .or_else(|_| PIPES[0].try_lock())
-            .unwrap_or_else(|_| PIPES[1].lock().unwrap_or_else(|e| e.into_inner()));
-        let _shared = GATE.read().unwrap_or_else(|e| e.into_inner());
-        drop(waiting);
-        run(&mut pipe)
-    }
+    let permit = SLOTS.acquire(alone);
+    let mut pipe = PIPES[permit.slot].lock().unwrap_or_else(|e| e.into_inner());
+    drop(waiting);
+    run(&mut pipe)
 }
 
 fn exchange(
@@ -301,13 +305,17 @@ fn exchange(
     }
     let pipe = pipe.as_mut().unwrap();
     let pid = pipe.pid;
-    let mark = |stage| {
-        if let Some(p) = PROCESSES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter_mut()
-            .find(|p| p.child.id() == pid)
+    let mark = |stage: Option<(Instant, u32, usize)>| {
+        let mut processes = PROCESSES.lock().unwrap_or_else(|e| e.into_inner());
+        if stage.is_some()
+            && words.len() >= amd::LARGE
+            && processes
+                .iter()
+                .any(|p| p.stage.is_some_and(|(_, _, n)| n >= amd::LARGE))
         {
+            OVERLAPS.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(p) = processes.iter_mut().find(|p| p.child.id() == pid) {
             p.stage = stage;
         }
     };
@@ -332,7 +340,13 @@ pub(in crate::d3d12x) fn compile(
         return Ok(None);
     };
     let identity = vk.object_store.identity;
-    run_limited(words.len() >= 64 * 1024, |pipe| {
+    let parallel = paired();
+    let available = if parallel && words.len() >= amd::LARGE {
+        super::super::windows_memory().map(|(ram, commit)| ram.min(commit))
+    } else {
+        None
+    };
+    run_limited(amd::exclusive(words.len(), parallel, available), |pipe| {
         if let Some(why) = failure() {
             return Err(why.to_owned());
         }
@@ -487,10 +501,17 @@ pub(super) fn check() -> io::Result<()> {
         return Err(io::Error::other("unexpected helper EOF accepted"));
     }
     drop((a, b));
-    // Neither small request can reach Vulkan while the exclusive gate
-    // is held, and two small requests can share it.
-    run_limited(true, |_| {
-        if GATE.try_read().is_ok() {
+    let parallel = requested();
+    let alone = amd::exclusive(878_153, parallel, Some(52 << 30));
+    if alone == parallel {
+        return Err(io::Error::other("unexpected large stage mode"));
+    }
+    eprintln!(
+        "Windows shader test: large_mode={}",
+        if parallel { "paired" } else { "exclusive" }
+    );
+    run_limited(amd::exclusive(878_153, parallel, None), |_| {
+        if !SLOTS.full() {
             return Err(io::Error::other("large shader was not exclusive"));
         }
         Ok(())
@@ -500,12 +521,15 @@ pub(super) fn check() -> io::Result<()> {
         for _ in 0..2 {
             let tx = tx.clone();
             scope.spawn(move || {
-                run_limited(false, |_| {
-                    let (release, hold) = std::sync::mpsc::channel::<()>();
-                    if tx.send(release).is_ok() {
-                        let _ = hold.recv_timeout(Duration::from_secs(10));
-                    }
-                })
+                run_limited(
+                    amd::exclusive(if parallel { 878_153 } else { 1 }, parallel, Some(52 << 30)),
+                    |_| {
+                        let (release, hold) = std::sync::mpsc::channel::<()>();
+                        if tx.send(release).is_ok() {
+                            let _ = hold.recv_timeout(Duration::from_secs(10));
+                        }
+                    },
+                )
             });
         }
         drop(tx);
@@ -516,7 +540,7 @@ pub(super) fn check() -> io::Result<()> {
                     .map_err(io::Error::other)?,
             );
         }
-        if PIPES.iter().any(|slot| slot.try_lock().is_ok()) || GATE.try_write().is_ok() {
+        if PIPES.iter().any(|slot| slot.try_lock().is_ok()) || !SLOTS.full() {
             return Err(io::Error::other("shared compiler limit not enforced"));
         }
         Ok(())

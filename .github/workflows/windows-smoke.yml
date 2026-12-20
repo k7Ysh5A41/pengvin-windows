@@ -39,7 +39,7 @@ jobs:
           $root = Join-Path $env:RUNNER_TEMP 'PengVIn portable 测试'
           $caller = Join-Path $env:RUNNER_TEMP 'other working directory'
           New-Item -ItemType Directory -Path $root, $caller | Out-Null
-          Copy-Item '.\target\x86_64-pc-windows-gnu\debug\pengvin.exe', '.\Check-Windows.cmd' -Destination $root
+          Copy-Item '.\target\x86_64-pc-windows-gnu\debug\pengvin.exe', '.\Check-Windows.cmd', '.\Start-Faster.cmd' -Destination $root
           Set-Location $caller
           $env:APPDATA = Join-Path $caller 'roaming'
           $env:LOCALAPPDATA = Join-Path $caller 'local'
@@ -47,6 +47,10 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & "$root\Check-Windows.cmd" --cpu-only
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          if (!(Test-Path "$root\logs\launch\WinCheck-*.log")) { throw 'Missing portable log' }
+          if (!(Select-String -Quiet -Path "$root\logs\launch\WinCheck-*.log" -SimpleMatch 'large_mode=exclusive')) { throw 'Missing conservative mode' }
+          & "$root\Start-Faster.cmd" --cpu-only
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Select-String -Quiet -Path "$root\logs\launch\WinCheck-*.log" -SimpleMatch 'large_mode=paired')) { throw 'Missing paired mode' }
+          if ($env:PENGVIN_WIN10_PARALLEL) { throw 'Shader setting leaked into parent' }
           if (!(Test-Path "$root\temp")) { throw 'Missing portable temp directory' }
           if (Get-ChildItem -Force $caller) { throw 'Unexpected data outside portable folder' }
