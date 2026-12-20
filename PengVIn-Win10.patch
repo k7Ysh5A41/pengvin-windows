@@ -1,0 +1,2717 @@
+diff --git a/.github/workflows/windows-smoke.yml b/.github/workflows/windows-smoke.yml
+index 2464185..17d696b 100644
+--- a/.github/workflows/windows-smoke.yml
++++ b/.github/workflows/windows-smoke.yml
+@@ -24,7 +24,7 @@ jobs:
+         run: |
+           rustup target add x86_64-pc-windows-gnu
+           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+-          & C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-glslang"
++          & C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-glslang mingw-w64-x86_64-spirv-tools"
+           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+           $bin = 'C:\msys64\mingw64\bin'
+           if (!(Test-Path "$bin\glslangValidator.exe")) {
+@@ -39,7 +39,11 @@ jobs:
+           $root = Join-Path $env:RUNNER_TEMP 'PengVIn portable 测试'
+           $caller = Join-Path $env:RUNNER_TEMP 'other working directory'
+           New-Item -ItemType Directory -Path $root, $caller | Out-Null
+-          Copy-Item '.\target\x86_64-pc-windows-gnu\debug\pengvin.exe', '.\Check-Windows.cmd' -Destination $root
++          Copy-Item '.\target\x86_64-pc-windows-gnu\debug\pengvin.exe', '.\Check-Windows.cmd', '.\Start-Faster.cmd' -Destination $root
++          & '.\scripts\stage-spirv-tools.ps1' -Bin 'C:\msys64\mingw64\bin' -Destination $root
++          Get-ChildItem -File "$root\deps\spirv-tools" | ForEach-Object {
++            Write-Host "SPIRV-Tools package $($_.Name) $((Get-FileHash -LiteralPath $_.FullName).Hash)"
++          }
+           Set-Location $caller
+           $env:APPDATA = Join-Path $caller 'roaming'
+           $env:LOCALAPPDATA = Join-Path $caller 'local'
+@@ -47,6 +51,16 @@ jobs:
+           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+           & "$root\Check-Windows.cmd" --cpu-only
+           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+-          if (!(Test-Path "$root\logs\launch\WinCheck-*.log")) { throw 'Missing portable log' }
++          if (!(Select-String -Quiet -Path "$root\logs\launch\WinCheck-*.log" -SimpleMatch 'large_mode=exclusive')) { throw 'Missing conservative mode' }
++          & "$root\Start-Faster.cmd" 2 --cpu-only
++          if ($LASTEXITCODE) { exit $LASTEXITCODE }
++          if (!(Select-String -Quiet -Path "$root\logs\launch\WinCheck-*.log" -SimpleMatch 'large_mode=paired')) { throw 'Missing paired mode' }
++          & "$root\Start-Faster.cmd" --cpu-only
++          if ($LASTEXITCODE) { exit $LASTEXITCODE }
++          if (!(Select-String -Quiet -Path "$root\logs\launch\WinCheck-*.log" -SimpleMatch 'large_mode=auto initial=4 tested=8')) { throw 'Adaptive shader test did not reach 8 helpers' }
++          foreach ($mark in 'Windows SPIRV-Tools validation / binary pipes OK','Windows isolated shader exit / no replay OK','Windows compact shadow isolation OK') {
++            if (!(Select-String -Quiet -Path "$root\logs\launch\WinCheck-*.log" -SimpleMatch $mark)) { throw "Missing self-test marker $mark" }
++          }
++          if ($env:PENGVIN_WIN10_PARALLEL) { throw 'Shader setting leaked into parent' }
+           if (!(Test-Path "$root\temp")) { throw 'Missing portable temp directory' }
+           if (Get-ChildItem -Force $caller) { throw 'Unexpected data outside portable folder' }
+diff --git a/Start-Faster.cmd b/Start-Faster.cmd
+new file mode 100644
+index 0000000..fc4ceba
+--- /dev/null
++++ b/Start-Faster.cmd
+@@ -0,0 +1,12 @@
++@echo off
++setlocal EnableExtensions
++set "PENGVIN_WIN10_PARALLEL=auto"
++if "%~1"=="2" (
++  set "PENGVIN_WIN10_PARALLEL=2"
++  shift /1
++)
++if /i "%~1"=="--cpu-only" goto check
++"%~dp0pengvin.exe"
++exit /b %errorlevel%
++:check
++"%~dp0Check-Windows.cmd" --cpu-only
+diff --git a/WINDOWS-10.md b/WINDOWS-10.md
+index 91e66ce..22744c7 100644
+--- a/WINDOWS-10.md
++++ b/WINDOWS-10.md
+@@ -4,10 +4,26 @@
+ 
+ ## 直接启动
+ 
+-1. 解压到一个可写的文件夹。升级时将新包中的同名程序和脚本覆盖到原目录，保留现有的本地数据。
++1. 解压到一个可写的文件夹。升级时把 ZIP 完整解压到原目录，覆盖同名程序和脚本并合并 `deps` 文件夹。保留已有的其他依赖、配置、缓存和存档。
+ 2. 双击 `pengvin.exe` 即可。程序按顺序在自身目录、`game` 子目录、上一级目录查找 `game_scarlett_master.exe`。拖放游戏文件或目录仍可指定游戏位置，优先于自动查找。存档、配置、缓存和日志仍在程序目录内。
+ 3. 双击启动默认使用 `--precompile all`，先从游戏目录中的 `shaders.rpf` 和本机首次使用记录预编译可还原的图形、计算管线。首次编译可能需要数小时，控制台的 `shaders:` 行显示进度。可用内存充足时，7800X3D 可用 16 个逻辑处理器并行编译。可用内存不足或驱动限制并发时会自动减速。以后启动会复用有效缓存，请保留 `cache`。
+-   编译阶段会交错处理大小不同的任务，使用相同着色器的任务尽量复用内存中的对象。控制台每隔约 5 秒输出一次 `Windows shaders`。请看 `pid` 指定的编译子进程，`CPU` 是采样期间该进程占全部逻辑处理器的比例。`jobs/s` 包含缓存命中。`translating`、`driver`、`binary` 和 `waiting_for_stage` 分别是采样时正在翻译、调用 Vulkan 编译、恢复二进制、等待共享着色器的线程数。`held` 是当前复用的对象数。进度未变化时请保留控制台，日志能区分这些情况。
++   在使用索引描述符和着色器缓存的 AMD 显卡上，双击 `pengvin.exe` 仍采用稳妥模式。最多两个 Vulkan 辅助进程并行工作，达到 65,536 个 SPIR-V 字的着色器单独编译。
++
++   **自动加速**。退出旧版后双击同目录中的 `Start-Faster.cmd`。该脚本只改变本次全量预编译的并发度，仍沿用原缓存并预热所有可还原的管线。内存充足时从 4 路开始，每约 5 秒检查一次。上个采样周期有成功导入的结果且仍有任务排队时，按 4 → 6 → 8 逐级增加。上限还取决于 CPU 工作线程数和内存余量。需要固定双路时，可从命令提示符运行 `Start-Faster.cmd 2`。不要同时启动多个实例。
++
++   自动模式取可用物理内存和可提交内存两者中较小的值。余量达到 8、16、24、32 GiB 时分别允许最多 2、4、6、8 路。低于 8 GiB 或无法读取时，自动模式只放行一路。降档时会让已开始的任务完成。排队的任务在获得编译名额前会重新检查内存余量。先前因内存不足而降到一路时，一旦满足升档条件，其他任务就可以并行开始，无需等待当前任务结束。无法监听显示驱动恢复事件时回到稳妥模式。
++
++   为防止多个大型任务同时达到内存峰值，程序还按送入辅助进程前的 SPIR-V 字数分配 8 份并发额度。少于 90 万字的任务占 1 份，90 万字起占 2 份，100 万字起占 4 份。达到 125 万字时，程序等其他任务完成，再用新辅助进程单独编译。内存余量和并发额度都允许时才会开始新任务。
++
++   Windows AMD 辅助进程对未命中缓存的大型计算着色器尝试消除冗余读写和重复计算。达到 125 万字的计算着色器在独立进程中通过随包的 `deps/spirv-tools/spirv-opt.exe` 处理。它从原始 SPIR-V 开始，验证输入和优化后的模块，保留绑定和特化常量。模块通过本机管道传递。日志中的 `Windows AMD SPIRV-Tools validated` 记录原始字数和提交字数，`Windows AMD isolated import OK` 表示该任务的驱动二进制已成功导入。
++
++   在 RDNA2 原生波前、分段寻址和软件 BVH 遍历路径上，光追阴影着色器 `Cs-c62f8300` 使用单独的翻译缓存键。翻译器会分析跨分支的寄存器使用，减少重复运算。这个任务始终独占编译额度，SPIRV-Tools 只重排 ID 并验证模块。日志中的 `Windows AMD shadow Cs-c62f8300 imported` 表示本次新编译的二进制已成功导入。若之后命中缓存，无需重复编译。进度超过 70% 也可能是因为有一项暂缓，需同时检查 `deferred` 和失败计数。
++
++   控制台显示 `large_mode=auto` 表示已启用自动加速。`Windows shaders` 中的 `limit` 是当前并发上限，`driver` 是采样时正在处理的编译请求数，`helpers` 是已启动的辅助进程数（含空闲进程），`units` 是已占用的并发额度，`ram_mib`、`commit_mib` 分别为可用物理内存和剩余可提交内存，`headroom_mib` 是两者中较小的值。`CPU` 合计主编译进程和辅助进程的占用率。`imported` 是成功导入的结果数，`driver_queue` 是等待编译的线程数。`jobs/s` 包含缓存命中。耗时较长的任务会显示进程号、着色器阶段、字数和耗时。
++
++   如果一个独立运行的超大计算着色器未通过验证，或它在提交给驱动时发生了已确认的辅助进程访问冲突（`0xc0000005`），本轮会记下失败的着色器，不再提交同一个任务，并继续编译其余任务。此时日志会显示 `deferred=1`。程序保留已生成的缓存，最后报告全量编译未完成，不写完成标记，也不把失败的着色器交给游戏进程重试。
++
++   如果检测到 Windows 显示驱动恢复事件（Display 4101）、Vulkan 设备丢失、第二个不同的独立任务失败或原因不明的辅助进程断开，本轮预编译会停止，已写入的缓存可以继续使用。程序只在本轮编译时订阅新事件，订阅不可用时仍检查 Vulkan 错误和进程通信。发生屏幕闪烁或驱动超时提示时请停止测试，保留 `logs`，不要连续重启。程序不会更改 Windows 驱动超时设置。
+ 
+ 4. 每次启动会在进入游戏前分批预热完整列表中的 Vulkan 着色器对象。`Windows pipeline warm-up complete` 记录成功恢复、跳过和仍驻留的数量。预热不设常驻对象数量上限，只有系统报告可用物理内存低于 3 GiB 时才按内存余量回收一部分。缺失或被驱动拒绝的二进制、被释放的对象及运行时才出现的变体，仍可能在游戏中加载或编译。预编译进程报告失败时会停止启动，请保留日志。
+ 5. 看到左下角的 `Enter / Pad A    Play` 后，点一下游戏窗口，再按回车或手柄 A 进入游戏。此时程序在等待确认。游戏创建的顶层 `Americas` 窗口与 PengVIn 共用显示窗口。单独的控制台用于记录日志，关闭它会中止运行。`F6` 用于性能测试。
+@@ -63,7 +79,7 @@
+ 
+ ## 从本分支构建
+ 
+-使用仓库固定版本的 Rust、MinGW-w64 和带有 `glslangValidator` 的 glslang。确保编译器和 glslangValidator 在 PATH 中。项目会自动从源文件生成嵌入的着色器。单独构建命令行版本可使用下列命令。
++使用仓库固定版本的 Rust、MinGW-w64 和带有 `glslangValidator` 的 glslang。将编译器、glslangValidator 和支持 Vulkan 1.4 的 `spirv-opt.exe` 加入 PATH。MSYS2 的工具来自 `mingw-w64-x86_64-spirv-tools` 包，构建脚本会把它和运行库放到输出目录的 `deps/spirv-tools`。项目会自动从源文件生成嵌入的着色器。单独构建命令行版本可使用下列命令。
+ 
+ ```powershell
+ rustup target add x86_64-pc-windows-gnu
+diff --git a/apps/pengvin/src/main.rs b/apps/pengvin/src/main.rs
+index 6778d19..9e61b4a 100644
+--- a/apps/pengvin/src/main.rs
++++ b/apps/pengvin/src/main.rs
+@@ -247,6 +247,18 @@ fn main() -> ExitCode {
+         return ExitCode::FAILURE;
+     }
+     #[cfg(windows)]
++    if std::env::args_os().nth(1).as_deref()
++        == Some(std::ffi::OsStr::new(pengvin_gpu::d3d12x::precompile::DRIVER_COMMAND))
++    {
++        return match pengvin_gpu::d3d12x::precompile::serve() {
++            Ok(()) => ExitCode::SUCCESS,
++            Err(error) => {
++                eprintln!("Windows shader helper: {error}");
++                ExitCode::FAILURE
++            }
++        };
++    }
++    #[cfg(windows)]
+     if let Some(status) = windows::desktop_launch() {
+         return status;
+     }
+diff --git a/apps/pengvin/src/run/precompile.rs b/apps/pengvin/src/run/precompile.rs
+index eba8192..1ec0654 100644
+--- a/apps/pengvin/src/run/precompile.rs
++++ b/apps/pengvin/src/run/precompile.rs
+@@ -314,7 +314,15 @@ pub fn pass(
+                 break Passed::Failed;
+             }
+             _ if launches >= LAUNCHES => break Passed::Failed,
+-            Some(Message::Checkpoint) => {}
++            Some(Message::Checkpoint) if !cfg!(windows) || wanted != Precompile::All || ran.exit.code() == 0 => {}
++            #[cfg(windows)]
++            _ if wanted == Precompile::All => {
++                reporter.note(&format!(
++                    "shaders: Windows precompile exited unexpectedly (0x{:08x}); no automatic driver retry",
++                    ran.exit.code() as u32
++                ));
++                break Passed::Failed;
++            }
+             _ => {
+                 reporter.note(&format!(
+                     "shaders: the precompile step died (exit {}); it goes on without what it was compiling",
+diff --git a/apps/pengvin/src/windows.rs b/apps/pengvin/src/windows.rs
+index a68f33d..0dd3483 100644
+--- a/apps/pengvin/src/windows.rs
++++ b/apps/pengvin/src/windows.rs
+@@ -453,6 +453,7 @@ pub fn check(cpu_only: bool) -> Result<()> {
+     if cpu_only {
+         let workers = pengvin_gpu::d3d12x::precompile::check_windows_workers().map_err(anyhow::Error::msg)?;
+         eprintln!("Windows shader workers / process CPU time OK: {workers} concurrent workers");
++        eprintln!("Windows shader helper pipes / repeated stages / exclusive large stages / display reset stop OK");
+         eprintln!("OK (graphics skipped)");
+         return Ok(());
+     }
+diff --git a/build-windows.ps1 b/build-windows.ps1
+index f9a0cfa..010655c 100644
+--- a/build-windows.ps1
++++ b/build-windows.ps1
+@@ -55,6 +55,12 @@ if ($LASTEXITCODE -ne 0) {
+ $profile = if ($DebugBuild) { "debug" } else { "release" }
+ $exe = Join-Path $PSScriptRoot "target\$target\$profile\pengvin.exe"
+ if (Test-Path $exe) {
++    $tool = Get-Command 'spirv-opt.exe' -ErrorAction SilentlyContinue
++    if ($tool) {
++        & "$PSScriptRoot\scripts\stage-spirv-tools.ps1" -Bin (Split-Path $tool.Source) -Destination (Split-Path $exe)
++    } else {
++        Write-Warning 'Install SPIRV-Tools to enable isolated AMD compute shader validation.'
++    }
+     $sizeMb = [Math]::Round((Get-Item $exe).Length / 1MB, 2)
+     Write-Host "==> Built $exe ($sizeMb MiB)" -ForegroundColor Green
+     Write-Host "==> Ensure latest NVIDIA Game Ready/Studio driver (Vulkan 1.3+) is installed." -ForegroundColor Yellow
+diff --git a/crates/pengvin-gpu/src/d3d12x/backend.rs b/crates/pengvin-gpu/src/d3d12x/backend.rs
+index 1cd6748..14bdacb 100644
+--- a/crates/pengvin-gpu/src/d3d12x/backend.rs
++++ b/crates/pengvin-gpu/src/d3d12x/backend.rs
+@@ -2731,8 +2731,73 @@ impl VkBackend {
+         StageSubgroups { required_size, flags: shader_object_flags(stage_flags) }
+     }
+ 
++    fn shader_device(&self) -> ShaderDevice<'_> {
++        ShaderDevice {
++            device: self.device,
++            objects: &self.fns.shader_objects,
++            set_layouts: self.descriptors.set_layouts(),
++        }
++    }
++
++    pub(super) fn compile_stage<T>(&self, words: &[u32], create: impl FnOnce() -> T) -> T {
++        let is_heavy = crate::d3d12x::compiler::in_heavy_job()
++            || crate::d3d12x::compiler::classify_spirv(words) == crate::d3d12x::compiler::JobWeight::Heavy;
++        let _heavy = if is_heavy {
++            waited(|| crate::d3d12x::compiler::acquire_heavy_permit(words.len()))
++        } else {
++            None
++        };
++        let _permit = waited(|| acquire_compile_permit(self.ctx.host().compile));
++        given_to_the_compiler("stage object");
++        #[cfg(windows)]
++        let _active = super::precompile::windows::active(&super::precompile::windows::DRIVER);
++        in_driver(create)
++    }
++
+     pub(crate) fn create_shader_object(&self, desc: &ShaderObjectDesc) -> Result<VkShaderEXT, ShaderError> {
+-        let objects = &self.fns.shader_objects;
++        let create = || {
++            #[cfg(windows)]
++            if let Some(why) = super::precompile::windows::driver::failure() {
++                return Err(ShaderError::Interrupted(why));
++            }
++            let result = self.shader_device().create(desc);
++            #[cfg(windows)]
++            if matches!(result, Err(ShaderError::Driver(crate::vk::ffi::VK_ERROR_DEVICE_LOST))) {
++                super::precompile::windows::driver::lost_device();
++            }
++            result
++        };
++        match desc.code {
++            ShaderCode::Spirv(words) => self.compile_stage(words, create),
++            ShaderCode::Binary(_) => {
++                let _in_driver = pengvin_probe::span!("driver: a shader is made from a binary");
++                #[cfg(windows)]
++                let _active = super::precompile::windows::active(&super::precompile::windows::BINARY);
++                create()
++            }
++        }
++    }
++
++    pub(crate) fn destroy_shader_object(&self, shader: VkShaderEXT) {
++        self.shader_device().destroy(shader);
++    }
++
++    pub(crate) fn shader_object_binary(&self, shader: VkShaderEXT) -> Result<Vec<u8>, String> {
++        self.shader_device().binary(shader)
++    }
++}
++
++// Only these handles are needed to compile a stage. A driver helper never
++// opens the object store, sampler journal or descriptor pool.
++struct ShaderDevice<'a> {
++    device: VkDevice,
++    objects: &'a ShaderObjectFns,
++    set_layouts: &'a [crate::vk::ffi::VkDescriptorSetLayout],
++}
++
++impl ShaderDevice<'_> {
++    fn create(&self, desc: &ShaderObjectDesc) -> Result<VkShaderEXT, ShaderError> {
++        let objects = self.objects;
+         let rss_info = desc.required_subgroup_size.map(|required_subgroup_size| {
+             VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
+                 s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+@@ -2740,7 +2805,7 @@ impl VkBackend {
+                 required_subgroup_size,
+             }
+         });
+-        let set_layouts = self.descriptors.set_layouts();
++        let set_layouts = self.set_layouts;
+         let push_range = crate::vk::ffi::VkPushConstantRange {
+             stageFlags: VK_SHADER_STAGE_ALL,
+             offset: 0,
+@@ -2780,46 +2845,23 @@ impl VkBackend {
+             pSpecializationInfo: std::ptr::null(),
+         };
+         let mut shader: VkShaderEXT = VK_NULL_HANDLE;
+-        let out = &raw mut shader;
+-        let create = || unsafe { (objects.create_shaders)(self.device, 1, &info, std::ptr::null(), out) };
+-        let res = match desc.code {
+-            ShaderCode::Spirv(words) => {
+-                let is_heavy = crate::d3d12x::compiler::in_heavy_job()
+-                    || crate::d3d12x::compiler::classify_spirv(words) == crate::d3d12x::compiler::JobWeight::Heavy;
+-                let _heavy = if is_heavy {
+-                    waited(|| crate::d3d12x::compiler::acquire_heavy_permit(words.len()))
+-                } else {
+-                    None
+-                };
+-                let _permit = waited(|| acquire_compile_permit(self.ctx.host().compile));
+-                given_to_the_compiler("stage object");
+-                #[cfg(windows)]
+-                let _active = super::precompile::windows::active(&super::precompile::windows::DRIVER);
+-                in_driver(create)
+-            }
+-            ShaderCode::Binary(_) => {
+-                let _in_driver = pengvin_probe::span!("driver: a shader is made from a binary");
+-                #[cfg(windows)]
+-                let _active = super::precompile::windows::active(&super::precompile::windows::BINARY);
+-                create()
+-            }
+-        };
++        let res = unsafe { (objects.create_shaders)(self.device, 1, &info, std::ptr::null(), &mut shader) };
+         if res == VK_SUCCESS && shader != VK_NULL_HANDLE {
+             Ok(shader)
+         } else {
+-            self.destroy_shader_object(shader);
++            self.destroy(shader);
+             Err(ShaderError::Driver(res))
+         }
+     }
+ 
+-    pub(crate) fn destroy_shader_object(&self, shader: VkShaderEXT) {
++    fn destroy(&self, shader: VkShaderEXT) {
+         if shader != VK_NULL_HANDLE {
+-            unsafe { (self.fns.shader_objects.destroy_shader)(self.device, shader, std::ptr::null()) };
++            unsafe { (self.objects.destroy_shader)(self.device, shader, std::ptr::null()) };
+         }
+     }
+ 
+-    pub(crate) fn shader_object_binary(&self, shader: VkShaderEXT) -> Result<Vec<u8>, String> {
+-        let objects = &self.fns.shader_objects;
++    fn binary(&self, shader: VkShaderEXT) -> Result<Vec<u8>, String> {
++        let objects = self.objects;
+         let mut size = 0usize;
+         let res = unsafe { (objects.get_shader_binary_data)(self.device, shader, &mut size, std::ptr::null_mut()) };
+         if res != VK_SUCCESS || size == 0 {
+@@ -2836,7 +2878,63 @@ impl VkBackend {
+         }
+         Ok(unsafe { std::slice::from_raw_parts(aligned.as_ptr().cast::<u8>(), size) }.to_vec())
+     }
++}
++
++#[cfg(windows)]
++pub(super) struct IndexedCompiler {
++    ctx: crate::vk::VkContext,
++    objects: ShaderObjectFns,
++    layout: crate::vk::ffi::VkDescriptorSetLayout,
++    pub identity: super::object_store::ObjectStoreIdentity,
++}
++
++#[cfg(windows)]
++impl IndexedCompiler {
++    pub fn new() -> Result<Self, String> {
++        use super::descriptors::indexed;
++        let ctx = crate::vk::VkContext::shader_compiler().map_err(|e| e.to_string())?;
++        let fns = load_backend_fns(
++            ctx.device, ctx.inst.get_device_proc_addr, &ctx.device_name,
++            ctx.extensions.shader_module_identifier, ctx.extensions.conservative_rasterization,
++            !ctx.extensions.device_address_commands,
++        ).map_err(|e| e.to_string())?;
++        let mut props: crate::vk::ffi::VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
++        unsafe { (ctx.inst.get_physical_device_properties)(ctx.physical_device, &mut props) };
++        let identity = super::object_store::ObjectStoreIdentity::of(
++            (props.vendorID, props.deviceID), ctx.shader_binary_uuid, ctx.shader_binary_version,
++            &object_layout(&indexed::layout_description(u32::MAX)),
++        );
++        let layout = indexed::compiler_layout(&ctx).map_err(|e| e.to_string())?;
++        Ok(Self { ctx, objects: fns.shader_objects, layout, identity })
++    }
+ 
++    pub fn compile(&self, desc: &ShaderObjectDesc, trace: bool) -> Result<Vec<u8>, String> {
++        let device = ShaderDevice {
++            device: self.ctx.device,
++            objects: &self.objects,
++            set_layouts: std::slice::from_ref(&self.layout),
++        };
++        let shader = device.create(desc)?;
++        if trace {
++            eprintln!("Windows AMD isolated vkCreateShadersEXT OK pid={}", std::process::id());
++        }
++        let result = device.binary(shader);
++        if trace && let Ok(bytes) = &result {
++            eprintln!("Windows AMD isolated vkGetShaderBinaryDataEXT OK pid={} bytes={}", std::process::id(), bytes.len());
++        }
++        device.destroy(shader);
++        result
++    }
++}
++
++#[cfg(windows)]
++impl Drop for IndexedCompiler {
++    fn drop(&mut self) {
++        unsafe { (self.ctx.dev.destroy_descriptor_set_layout)(self.ctx.device, self.layout, std::ptr::null()) };
++    }
++}
++
++impl VkBackend {
+     #[inline]
+     pub(crate) fn cmd_bind_shaders(&self, cmd: VkCommandBuffer, stages: &[u32], shaders: &[VkShaderEXT]) {
+         assert_eq!(stages.len(), shaders.len());
+@@ -3369,6 +3467,8 @@ const fn compute_stage_flags(
+ 
+ #[derive(Debug)]
+ pub(crate) enum ShaderError {
++    #[cfg(windows)]
++    Interrupted(&'static str),
+     Empty(u32),
+     Driver(VkResult),
+ }
+@@ -3376,6 +3476,8 @@ pub(crate) enum ShaderError {
+ impl From<ShaderError> for String {
+     fn from(error: ShaderError) -> Self {
+         match error {
++            #[cfg(windows)]
++            ShaderError::Interrupted(why) => why.to_owned(),
+             ShaderError::Empty(stage) => format!("no code for the object of stage {stage:#x}"),
+             ShaderError::Driver(res) => format!("vkCreateShadersEXT failed ({res})"),
+         }
+@@ -3456,6 +3558,22 @@ pub(crate) fn shader_target() -> pengvin_shader::Target {
+     }
+ }
+ 
++// The segmented RDNA2 translation of this tiled temporal shadow pass repeatedly
++// faults in the Windows AMD compiler, even with an isolated, validated module.
++// Use the existing control-flow and register optimizations at translation
++// time. The nvidia_shapes option is hashed per program and changes neither
++// the GPU type, subgroup width, address model nor the BVH implementation.
++#[cfg(any(windows, test))]
++pub(super) fn compact_shadow(id: u32, target: &pengvin_shader::Target) -> bool {
++    use pengvin_shader::{Addresses, Descriptors, HostGfx, RayNodes, Wave64};
++    id == 0xc62f8300
++        && target.gfx == HostGfx::Gfx10_3
++        && target.addresses == Addresses::Segmented
++        && target.descriptors == Descriptors::Indexed
++        && target.wave64 == Wave64::Native
++        && target.ray_nodes == RayNodes::Lowered
++}
++
+ pub(crate) fn shader_options(
+     code: &[u8],
+     opts: &SpirvTranslateOptions,
+@@ -3467,6 +3585,10 @@ pub(crate) fn shader_options(
+     }
+     let rq_null_tlas_counter = crate::d3d12x::rq_null_tlas::counter(&target);
+     let id = pengvin_shader::spirv::program_id(code);
++    #[cfg(windows)]
++    if opts.stage == pengvin_shader::HwStage::Cs && compact_shadow(id, &target) {
++        target.nvidia_shapes = true;
++    }
+     let rq_part_off = crate::d3d12x::rq_null_tlas::part_switch(&target, id);
+     pengvin_shader::ShaderOptions {
+         strip_custom_ext_for_validation,
+@@ -4191,6 +4313,31 @@ mod tests {
+     use crate::vk::host::wave_lanes;
+     use pengvin_shader::spirv::Wave64;
+ 
++    #[test]
++    fn compact_shadow_only_for_the_affected_segmented_target() {
++        use pengvin_shader::{Addresses, Descriptors, HostGfx, RayNodes, Target};
++        let base = Target {
++            gfx: HostGfx::Gfx10_3,
++            addresses: Addresses::Segmented,
++            descriptors: Descriptors::Indexed,
++            wave64: Wave64::Native,
++            ray_nodes: RayNodes::Lowered,
++            ..Target::default()
++        };
++        let program = 0xc62f8300;
++        assert!(compact_shadow(program, &base));
++        assert!(!compact_shadow(0xb5209f3b, &base));
++        for other in [
++            Target { gfx: HostGfx::Gfx11, ..base },
++            Target { descriptors: Descriptors::Raw, ..base },
++            Target { wave64: Wave64::Paired, ..base },
++            Target { addresses: Addresses::Rebased, ..base },
++            Target { ray_nodes: RayNodes::Structures, ..base },
++        ] {
++            assert!(!compact_shadow(program, &other));
++        }
++    }
++
+     fn subgroups(stages: u32, min: u32, max: u32) -> VkPhysicalDeviceSubgroupSizeControlProperties {
+         VkPhysicalDeviceSubgroupSizeControlProperties {
+             sType: 0,
+diff --git a/crates/pengvin-gpu/src/d3d12x/descriptors/indexed.rs b/crates/pengvin-gpu/src/d3d12x/descriptors/indexed.rs
+index 0fd5e62..ef5da19 100644
+--- a/crates/pengvin-gpu/src/d3d12x/descriptors/indexed.rs
++++ b/crates/pengvin-gpu/src/d3d12x/descriptors/indexed.rs
+@@ -1535,6 +1535,14 @@ pub(crate) fn layout_description(most: u32) -> Vec<u8> {
+     out
+ }
+ 
++#[cfg(windows)]
++pub(in crate::d3d12x) fn compiler_layout(ctx: &VkContext) -> Result<VkDescriptorSetLayout, VkError> {
++    if let Some(why) = unsupported(&ctx.descriptor_indexing, u32::MAX) {
++        return Err(VkError::Unsupported(why));
++    }
++    set_layout(ctx, u32::MAX)
++}
++
+ fn set_layout(ctx: &VkContext, most: u32) -> Result<VkDescriptorSetLayout, VkError> {
+     let (bindings, flags): (Vec<_>, Vec<VkFlags>) = layout_bindings(most).into_iter().unzip();
+     let flags_info = VkDescriptorSetLayoutBindingFlagsCreateInfo {
+diff --git a/crates/pengvin-gpu/src/d3d12x/objects.rs b/crates/pengvin-gpu/src/d3d12x/objects.rs
+index 4970bdf..92ea5f7 100644
+--- a/crates/pengvin-gpu/src/d3d12x/objects.rs
++++ b/crates/pengvin-gpu/src/d3d12x/objects.rs
+@@ -367,6 +367,11 @@ impl Registry {
+ }
+ 
+ pub(crate) trait Maker {
++    #[cfg(windows)]
++    fn compact_shadow(&self) -> bool {
++        false
++    }
++
+     fn device(&self) -> Option<&backend::VkBackend> {
+         None
+     }
+@@ -542,13 +547,22 @@ fn stage_in(
+                 return Ok((registry.compiled(shader, Some(spirv_key)), Made::DeltaBinary));
+             }
+             let start = std::time::Instant::now();
+-            let shader = timed("shader.driver_ns", || maker.create(&input.desc(ShaderCode::Spirv(words))))?;
++            let (shader, produced) = timed("shader.driver_ns", || {
++                let desc = input.desc(ShaderCode::Spirv(words));
++                #[cfg(windows)]
++                if let Some(vk) = maker.device()
++                    && let Some((shader, binary)) = super::precompile::windows::driver::compile(vk, &desc, &spirv_key, maker.compact_shadow())?
++                {
++                    return Ok((shader, Some(binary)));
++                }
++                maker.create(&desc).map(|shader| (shader, None::<Vec<u8>>))
++            })?;
+             let compiled = registry.compiled(shader, Some(spirv_key));
+             if let (Some(vk), Some(claim)) = (vk, claim) {
+                 let cost = start.elapsed().as_micros() as u64;
+                 let save = move |vk: &backend::VkBackend| {
+                     let _claim = claim;
+-                    let binary = vk.shader_object_binary(shader).ok()?;
++                    let binary = produced.or_else(|| vk.shader_object_binary(shader).ok())?;
+                     vk.store_object_with_spirv(&key, Some(&spirv_key), true, &binary).ok()?;
+                     if let Some(catalog) = &vk.object_store.catalog {
+                         catalog.binary(&key, blake3::hash(&binary).as_bytes(), cost);
+diff --git a/crates/pengvin-gpu/src/d3d12x/pipeline.rs b/crates/pengvin-gpu/src/d3d12x/pipeline.rs
+index d95058b..d05aa58 100644
+--- a/crates/pengvin-gpu/src/d3d12x/pipeline.rs
++++ b/crates/pengvin-gpu/src/d3d12x/pipeline.rs
+@@ -1088,7 +1088,7 @@ impl PipelineState {
+                 let options = backend::shader_options(&code, &opts, false);
+                 opts.native_override = Some(super::native::lighting_outputs(&code, &options)?);
+             }
+-            let maker = ComputeMaker { vk, refused_code: Cell::new(false) };
++            let maker = ComputeMaker { vk, program: pengvin_shader::spirv::program_id(&code), refused_code: Cell::new(false) };
+             let stage = try_compute(&maker, &code, &opts, &mut |_| {}).ok()?;
+             let bound = Bound::compute(stage.object).ok()?.of_programs([id, 0, 0, 0]);
+             Some(Binding::new(bound, None))
+@@ -2203,11 +2203,17 @@ pub(crate) fn compute_stage_input(vk: &backend::VkBackend, cs: &NativeProgram, c
+ }
+ 
+ struct ComputeMaker<'a> {
++    program: u32,
+     vk: &'a backend::VkBackend,
+     refused_code: Cell<bool>,
+ }
+ 
+ impl objects::Maker for ComputeMaker<'_> {
++    #[cfg(windows)]
++    fn compact_shadow(&self) -> bool {
++        backend::compact_shadow(self.program, &backend::shader_target())
++    }
++
+     fn device(&self) -> Option<&backend::VkBackend> {
+         Some(self.vk)
+     }
+@@ -2231,7 +2237,7 @@ fn make_compute(
+     opts: &mut SpirvTranslateOptions,
+     seen: &mut dyn FnMut(ComputeStep<'_>),
+ ) -> Result<MadeStage, Refusal> {
+-    let maker = ComputeMaker { vk, refused_code: Cell::new(false) };
++    let maker = ComputeMaker { vk, program: pengvin_shader::spirv::program_id(code), refused_code: Cell::new(false) };
+     let result = try_compute(&maker, code, opts, seen);
+     if !maker.refused_code.get() || opts.variants.is_some() {
+         return result;
+@@ -2254,7 +2260,7 @@ fn try_compute(
+     seen: &mut dyn FnMut(ComputeStep<'_>),
+ ) -> Result<MadeStage, Refusal> {
+     let vk = maker.vk;
+-    let program = pengvin_shader::spirv::program_id(code);
++    let program = maker.program;
+     let name = || format!("Cs-{program:08x}");
+     let input = compute_input(vk, code, opts);
+     let _naming = backend::naming(|| format!("key={} programs=Cs:{program:08x}", crate::d3d12x::precompile::hex(&input.translation)));
+diff --git a/crates/pengvin-gpu/src/d3d12x/precompile.rs b/crates/pengvin-gpu/src/d3d12x/precompile.rs
+index 9504631..b127ff1 100644
+--- a/crates/pengvin-gpu/src/d3d12x/precompile.rs
++++ b/crates/pengvin-gpu/src/d3d12x/precompile.rs
+@@ -18,12 +18,18 @@ use super::pipeline::{self, Built, PipelineState, ShippedGraphics, Targets};
+ use super::shipped::Shipped;
+ use crate::vk::host::PrecompileBuckets;
+ 
++#[cfg(any(windows, test))]
++mod amd;
++#[cfg(any(windows, test))]
++mod spirv_opt;
+ mod graphics;
+ pub(super) mod smart;
+ #[cfg(windows)]
+ pub(super) mod windows;
+ #[cfg(windows)]
+ pub use windows::check_windows_workers;
++#[cfg(windows)]
++pub use windows::driver::{DRIVER_COMMAND, serve};
+ 
+ const STATE: &str = "precompile.state";
+ const POISONED: &str = "precompile-poisoned.txt";
+@@ -1342,6 +1348,19 @@ struct JobMeta {
+     stages: [Option<StageKey>; 3],
+ }
+ 
++// Within each tier start with short stages. The real SPIR-V size and
++// current memory headroom are checked again before taking a driver slot.
++fn amd_charge(budget: usize, large_limit: usize) -> usize {
++    (budget / large_limit.max(1)).max(1)
++}
++
++fn amd_schedule(mut meta: JobMeta, words: usize) -> JobMeta {
++    let weight = words.max(meta.weight);
++    meta.bucket = if weight >= 64 * 1024 { 2 } else { 0 };
++    meta.weight = usize::MAX - weight;
++    meta
++}
++
+ fn graphics_info(
+     db: &Shipped,
+     k: usize,
+@@ -3577,6 +3596,15 @@ fn build_prepared(
+                     })
+                 });
+                 let took = started.elapsed();
++                #[cfg(windows)]
++                if built == Built::Failed && windows::driver::failure().is_some() {
++                    // This job was interrupted. Do not turn a display reset
++                    // into a permanent refusal of an unrelated shader.
++                    record(&job_record(END, &key, job));
++                    guard.finished = true;
++                    shared.tick.1.notify_all();
++                    return false;
++                }
+                 if recovered && built == Built::Cached {
+                     c.recovered.fetch_add(1, Ordering::Relaxed);
+                 }
+@@ -3600,6 +3628,10 @@ fn build_prepared(
+                     let line = failed_line(&describe(&shared.programs.uses, &shared.programs.origins, job), &key, refusal.as_ref());
+                     let whose = match refusal.as_ref().map(|r| &r.why) {
+                         Some(pipeline::Why::Translation(_)) => Some(REFUSED_BY_TRANSLATION),
++                        // A single failed helper must not permanently block
++                        // a shader in a later run with a fixed compiler.
++                        #[cfg(windows)]
++                        Some(pipeline::Why::Driver(why)) if windows::driver::deferred() == Some(why.as_str()) => None,
+                         Some(pipeline::Why::Driver(_)) => Some(REFUSED_BY_DRIVER),
+                         _ => None,
+                     };
+@@ -4467,6 +4499,11 @@ fn process_rss_bytes() -> Option<u64> {
+ 
+ #[cfg(windows)]
+ pub fn available_ram_bytes() -> Option<u64> {
++    windows_memory().map(|(ram, _)| ram)
++}
++
++#[cfg(windows)]
++fn windows_memory() -> Option<(u64, u64)> {
+     #[repr(C)]
+     struct MemoryStatusEx {
+         dw_length: u32,
+@@ -4494,7 +4531,7 @@ pub fn available_ram_bytes() -> Option<u64> {
+         ull_avail_extended_virtual: 0,
+     };
+     if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+-        Some(status.ull_avail_phys)
++        Some((status.ull_avail_phys, status.ull_avail_page_file))
+     } else {
+         None
+     }
+@@ -4758,6 +4795,14 @@ pub fn run(
+     // Use the existing stage-aware scheduler on Windows even for a driver
+     // with no memory buckets. Reuse only the metadata weights, never the
+     // other driver's memory charges or thread caps.
++    let amd_helpers = cfg!(windows) && !first_uses_only && !smart && vk.keeps_objects()
++        && vk.ctx.vendor_id == 0x1002 && vk.ctx.host().descriptors() == crate::vk::host::Descriptors::Indexed;
++    #[cfg(windows)]
++    let _driver_pass = amd_helpers.then(|| windows::driver::Pass::start(pool_workers, &mut note));
++    #[cfg(windows)]
++    let large_limit = windows::driver::large_limit();
++    #[cfg(not(windows))]
++    let large_limit = 1;
+     let mix = cfg!(windows) && policy.precompile_buckets.is_none() && pool_workers > 1;
+     let buckets = if mix {
+         crate::vk::host::CompilePolicy::bounded().precompile_buckets
+@@ -4843,10 +4888,13 @@ pub fn run(
+                 .collect();
+             let mut queue = Scheduler::new(
+                 &bucketed_items,
+-                if mix { [0; 3] } else { buckets.bucket_mb },
++                if mix && amd_helpers { [0, 0, amd_charge(mem_budget_mb, large_limit)] } else if mix { [0; 3] } else { buckets.bucket_mb },
+                 mem_budget_mb,
+                 mem_budget_mb,
+-                |(job, _, _)| job_schedule_info(&sched_ctx, job),
++                |(job, words, _)| {
++                    let meta = job_schedule_info(&sched_ctx, job);
++                    if mix && amd_helpers { amd_schedule(meta, words) } else { meta }
++                },
+                 |(_, _, heavy)| match (heavy, mix) {
+                     (false, _) => Kind::Light,
+                     (true, true) => Kind::Heavy(0),
+@@ -4931,6 +4979,15 @@ pub fn run(
+     #[cfg(windows)]
+     meter.report("plan", 0, &mut note);
+     let mut sampled = Instant::now();
++    #[cfg(windows)]
++    let check_driver = || -> Result<(), String> {
++        if let Some(why) = windows::driver::failure() {
++            flush_state();
++            let saved = super::objects::warm::save_plan()?;
++            return Err(format!("{why}; preserved {saved} pipeline inputs, no driver retry"));
++        }
++        Ok(())
++    };
+     for index in 0..pool_workers {
+         let shared = Arc::clone(&shared);
+         super::compiler::submit(move || run_worker(&shared, index));
+@@ -4944,6 +5001,12 @@ pub fn run(
+         progress(&p);
+         #[cfg(windows)]
+         meter.tick(p.done, &mut note);
++        #[cfg(windows)]
++        if windows::driver::failure().is_some() {
++            shared.queue.stop();
++            windows::driver::cancel();
++            break;
++        }
+         if p.done + deferred(&shared) >= total {
+             break;
+         }
+@@ -4978,6 +5041,8 @@ pub fn run(
+     shared.set_width(pool_workers);
+     super::compiler::drain_pool();
+     pipeline::flush_outputs();
++    #[cfg(windows)]
++    check_driver()?;
+     for line in take_failures(&shared) {
+         note(&line);
+     }
+@@ -5010,6 +5075,11 @@ pub fn run(
+             progress(&p);
+             #[cfg(windows)]
+             meter.tick(p.done, &mut note);
++            #[cfg(windows)]
++            if windows::driver::failure().is_some() {
++                windows::driver::cancel();
++                break;
++            }
+             if until(&p) {
+                 break;
+             }
+@@ -5023,15 +5093,20 @@ pub fn run(
+     };
+     let alone = std::mem::take(&mut *shared.guard.deferred.lock().unwrap_or_else(|e| e.into_inner()));
+     shared.guard.serial.store(true, Ordering::Relaxed);
+-    let mut run_serial = |job, total| {
++    let mut run_serial = |job, total| -> Result<(), String> {
++        #[cfg(windows)]
++        check_driver()?;
+         let one = Arc::clone(&shared);
+         let before = shared.counts.done.load(Ordering::Relaxed);
+         let estimated_words = classify_job(&shared.programs, job).estimated_spirv_words;
+         super::compiler::submit(move || build_or_fail(&one, job, estimated_words));
+         wait(&shared, total, &|p| p.done > before);
++        #[cfg(windows)]
++        check_driver()?;
++        Ok(())
+     };
+     for job in alone {
+-        run_serial(job, total);
++        run_serial(job, total)?;
+     }
+ 
+     let fallback = standalone_jobs(
+@@ -5048,13 +5123,22 @@ pub fn run(
+         .sum();
+     shared.counts.work_total.fetch_add(fallback_work, Ordering::Relaxed);
+     for job in fallback {
+-        run_serial(job, total);
++        run_serial(job, total)?;
+     }
++    #[cfg(windows)]
++    check_driver()?;
+     progress(&snapshot(&shared, total));
+     drop(building);
+     let _finalize = span_us("prep.finalize_us");
+     #[cfg(windows)]
+     note(&format!("Windows pipeline inputs: {}", super::objects::warm::save_plan()?));
++    #[cfg(windows)]
++    if let Some(why) = windows::driver::deferred() {
++        // Preserve the work without writing either completion marker or
++        // handing the failed shader back to a live game process.
++        flush_state();
++        return Err(format!("other jobs finished; incomplete shader plan, no driver retry: {why}"));
++    }
+     let retained = vk.keeps_objects() && !shared.counts.store_failed.load(Ordering::Relaxed);
+     let failed = shared.counts.failed.load(Ordering::Relaxed);
+     let retry = failed > shared.counts.failed_translation.load(Ordering::Relaxed);
+@@ -6321,6 +6405,82 @@ mod stable_id_tests {
+         sched.finish(&large, true);
+     }
+ 
++    #[test]
++    fn amd_queue_admits_one_large_estimate_and_keeps_small_jobs_runnable() {
++        let sem = HeavySemaphore::new(16);
++        let items = [(0, 64 * 1024), (0, 200 * 1024), (0, 11), (0, 5)];
++        let mut sched = Scheduler::new(
++            &items, [0, 0, 8192], 8192, 8192,
++            |words| amd_schedule(JobMeta { weight: 0, bucket: 0, stages: [None; 3] }, words),
++            |words| if words >= 64 * 1024 { Kind::Heavy(0) } else { Kind::Light },
++        );
++        sched.mix = true;
++        let next = || sched.next(&mut sched.state.lock().unwrap(), &sem);
++        let Next::Item(a) = next() else { panic!("first large job missing") };
++        assert_eq!(a.item.job, 64 * 1024);
++        let Next::Item(b) = next() else { panic!("first small job missing") };
++        assert_eq!(b.item.job, 5);
++        let Next::Item(c) = next() else { panic!("second small job missing") };
++        assert_eq!(c.item.job, 11);
++        assert!(matches!(next(), Next::Wait));
++        sched.finish(&a, true);
++        let Next::Item(d) = next() else { panic!("large job never released") };
++        assert_eq!(d.item.job, 200 * 1024);
++        for dispatched in [b, c, d] {
++            sched.finish(&dispatched, true);
++        }
++        assert!(matches!(next(), Next::Done));
++    }
++
++    #[test]
++    fn amd_auto_queue_can_fill_eight_independent_large_slots() {
++        let sem = HeavySemaphore::new(16);
++        let items: Vec<_> = (0..9).map(|n| (0, 629_547 + n)).collect();
++        let budget = 27_251;
++        let mut sched = Scheduler::new(
++            &items, [0, 0, amd_charge(budget, 8)], budget, budget,
++            |words| amd_schedule(JobMeta { weight: 0, bucket: 0, stages: [None; 3] }, words),
++            |_| Kind::Heavy(0),
++        );
++        sched.mix = true;
++        let next = || sched.next(&mut sched.state.lock().unwrap(), &sem);
++        let mut active = Vec::new();
++        for _ in 0..8 {
++            let Next::Item(d) = next() else { panic!("independent large stage held back") };
++            active.push(d);
++        }
++        assert!(matches!(next(), Next::Wait));
++        sched.finish(&active.pop().unwrap(), true);
++        let Next::Item(d) = next() else { panic!("ninth stage not released") };
++        active.push(d);
++        for d in active {
++            sched.finish(&d, true);
++        }
++        assert!(matches!(next(), Next::Done));
++    }
++
++    #[test]
++    fn amd_paired_queue_can_dispatch_a_second_independent_large_job() {
++        let sem = HeavySemaphore::new(16);
++        let items = [(0, 751_265), (0, 813_614), (0, 878_153)];
++        let budget = 27_251;
++        let mut sched = Scheduler::new(
++            &items, [0, 0, amd_charge(budget, 2)], budget, budget,
++            |words| amd_schedule(JobMeta { weight: 0, bucket: 0, stages: [None; 3] }, words),
++            |_| Kind::Heavy(0),
++        );
++        sched.mix = true;
++        let next = || sched.next(&mut sched.state.lock().unwrap(), &sem);
++        let Next::Item(a) = next() else { panic!("first large job missing") };
++        let Next::Item(b) = next() else { panic!("second large job missing") };
++        assert!(matches!(next(), Next::Wait));
++        sched.finish(&b, true);
++        let Next::Item(c) = next() else { panic!("free slot was not reused") };
++        sched.finish(&a, true);
++        sched.finish(&c, true);
++        assert!(matches!(next(), Next::Done));
++    }
++
+     #[test]
+     fn mixed_queue_uses_all_workers_and_defers_only_conflicting_stages() {
+         let sem = HeavySemaphore::new(16);
+diff --git a/crates/pengvin-gpu/src/d3d12x/precompile/amd.rs b/crates/pengvin-gpu/src/d3d12x/precompile/amd.rs
+new file mode 100644
+index 0000000..6b2f9c5
+--- /dev/null
++++ b/crates/pengvin-gpu/src/d3d12x/precompile/amd.rs
+@@ -0,0 +1,354 @@
++//! Reserve driver capacity before taking a pipe. Waiting for one particular
++//! pipe would leave the other idle when two shaders take very different times.
++use std::sync::{Condvar, Mutex};
++
++pub(super) const LARGE: usize = 64 * 1024;
++pub(super) const EXTRA_LARGE: usize = 1_250_000;
++const HEADROOM: u64 = 8 << 30;
++pub(super) const MAX: usize = 8;
++
++// Driver memory peaks long after the dispatch decision. Charge for the
++// original module, before driver-side compaction. Eight simultaneous ~1.2M
++// word modules exhausted headroom even on a 64 GiB machine.
++fn charge(words: usize) -> usize {
++    match words {
++        EXTRA_LARGE.. => MAX,
++        1_000_000.. => 4,
++        900_000.. => 2,
++        _ => 1,
++    }
++}
++
++// Allow four GiB of *available* physical and commit capacity per lane.
++// Cut back as soon as headroom falls; ramp up only after successful work.
++pub(super) fn ceiling(workers: usize, available: Option<u64>) -> usize {
++    let lanes = match available.map(|n| n >> 30) {
++        Some(32..) => MAX,
++        Some(24..) => 6,
++        Some(16..) => 4,
++        Some(8..) => 2,
++        _ => 1,
++    };
++    lanes.min(workers.max(1))
++}
++
++pub(super) fn next_limit(current: usize, cap: usize, imports: usize, queued: usize) -> usize {
++    let grow = imports > 0 && queued > 0;
++    (current + if grow { 2 } else { 0 }).min(cap)
++}
++
++// Temporary memory pressure in auto mode belongs to the shared limit. An
++// exclusive waiter blocks every other request until its own compile ends.
++fn exclusive(words: usize, large_limit: usize, headroom: impl Fn() -> Option<u64>) -> bool {
++    words >= EXTRA_LARGE
++        || (words >= LARGE
++            && match large_limit {
++                0 | 1 => true,
++                2 => headroom().is_none_or(|n| n < HEADROOM),
++                _ => false,
++            })
++}
++
++struct State {
++    busy: [usize; MAX],
++    limit: usize,
++    waiting_exclusive: usize,
++}
++
++impl Default for State {
++    fn default() -> Self {
++        Self {
++            busy: [0; MAX],
++            limit: 2,
++            waiting_exclusive: 0,
++        }
++    }
++}
++
++impl State {
++    fn full(&self) -> bool {
++        // A previous, wider window can still have work in the upper slots.
++        self.busy.iter().filter(|b| **b != 0).count() >= self.limit || self.load() >= MAX
++    }
++
++    fn load(&self) -> usize {
++        self.busy.iter().sum()
++    }
++
++    fn reserve(&mut self, units: usize) -> Option<usize> {
++        if (units < MAX && self.waiting_exclusive != 0) || self.full() || self.load() + units > MAX
++        {
++            return None;
++        }
++        let slot = self.busy[..self.limit].iter().position(|&n| n == 0)?;
++        self.busy[slot] = units;
++        Some(slot)
++    }
++}
++
++#[derive(Default)]
++pub(super) struct Slots {
++    state: Mutex<State>,
++    ready: Condvar,
++}
++
++pub(super) struct Permit<'a> {
++    pool: &'a Slots,
++    pub slot: usize,
++}
++
++impl Slots {
++    pub fn acquire(
++        &self,
++        words: usize,
++        large_limit: usize,
++        headroom: impl Fn() -> Option<u64>,
++    ) -> Permit<'_> {
++        let alone = exclusive(words, large_limit, &headroom);
++        let units = if alone { MAX } else { charge(words) };
++        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
++        state.waiting_exclusive += usize::from(alone);
++        loop {
++            // A queued request can outlive several memory swings. Recheck
++            // on wake under the same lock as the reservation. Only the
++            // progress meter can increase the shared limit again.
++            if large_limit > 2 && !state.full() {
++                state.limit = state.limit.min(ceiling(large_limit, headroom()));
++            }
++            if let Some(slot) = state.reserve(units) {
++                state.waiting_exclusive -= usize::from(alone);
++                return Permit { pool: self, slot };
++            }
++            state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
++        }
++    }
++
++    pub fn full(&self) -> bool {
++        self.state.lock().unwrap_or_else(|e| e.into_inner()).full()
++    }
++
++    pub fn load(&self) -> usize {
++        self.state.lock().unwrap_or_else(|e| e.into_inner()).load()
++    }
++
++    pub fn limit(&self) -> usize {
++        self.state.lock().unwrap_or_else(|e| e.into_inner()).limit
++    }
++
++    pub fn set_limit(&self, limit: usize) {
++        self.update_limit(|_| limit);
++    }
++
++    pub fn update_limit(&self, update: impl FnOnce(usize) -> usize) {
++        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
++        let old = state.limit;
++        state.limit = update(old).clamp(1, MAX);
++        if state.limit > old {
++            self.ready.notify_all();
++        }
++    }
++}
++
++impl Drop for Permit<'_> {
++    fn drop(&mut self) {
++        let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
++        state.busy[self.slot] = 0;
++        self.pool.ready.notify_all();
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn large_modules_reserve_capacity_before_the_memory_peak() {
++        let mut state = State {
++            limit: MAX,
++            ..State::default()
++        };
++        assert_eq!(state.reserve(charge(1_193_304)), Some(0));
++        assert_eq!(state.reserve(charge(1_207_266)), Some(1));
++        assert_eq!(state.reserve(charge(1_196_946)), None);
++        assert!(state.full());
++        state.busy[0] = 0;
++        assert_eq!(state.reserve(charge(987_000)), Some(0));
++        assert_eq!(state.reserve(charge(1_196_946)), None);
++        assert_eq!(state.reserve(charge(800_000)), Some(2));
++        assert_eq!(state.reserve(charge(700_000)), Some(3));
++        assert!(state.full());
++    }
++
++    #[test]
++    fn a_giant_stage_gets_an_empty_pool_and_returns_all_capacity() {
++        let slots = Slots::default();
++        slots.set_limit(MAX);
++        let free = || Some(52 << 30);
++        for width in [1, 2, MAX] {
++            assert!(exclusive(1_285_061, width, free));
++            let permit = slots.acquire(1_285_061, width, free);
++            slots.set_limit(4);
++            assert_eq!(slots.load(), MAX);
++            assert!(slots.full());
++            drop(permit);
++            assert_eq!(slots.load(), 0);
++        }
++    }
++
++    #[test]
++    fn auto_grows_only_with_demand_and_completed_imports() {
++        let cap = ceiling(16, Some(51 << 30));
++        let initial = cap.min(4);
++        assert_eq!(initial, 4);
++        assert_eq!(next_limit(initial, cap, 0, 12), 4);
++        assert_eq!(next_limit(initial, cap, 10, 0), 4);
++        assert_eq!(next_limit(initial, cap, 10, 12), 6);
++        assert_eq!(next_limit(6, cap, 20, 10), 8);
++        assert_eq!(next_limit(8, cap, 20, 8), 8);
++        assert_eq!(next_limit(8, ceiling(16, Some(14 << 30)), 20, 8), 2);
++        assert_eq!(ceiling(16, None), 1);
++        assert_eq!(ceiling(16, Some(7 << 30)), 1);
++        assert_eq!(ceiling(3, Some(48 << 30)), 3);
++    }
++
++    #[test]
++    fn a_memory_cutback_does_not_make_a_long_stage_permanently_exclusive() {
++        let slots = Slots::default();
++        slots.set_limit(MAX);
++        let heavy = slots.acquire(869_228, MAX, || Some(7_430 << 20));
++        assert_eq!(slots.limit(), 1);
++        assert!(slots.full());
++
++        let free = Some(45_334 << 20);
++        slots.update_limit(|n| next_limit(n, ceiling(MAX, free), 1, 15));
++        assert_eq!(slots.limit(), 3);
++        assert!(!slots.full());
++        let another = slots.acquire(844_048, MAX, || free);
++        assert_ne!(heavy.slot, another.slot);
++        drop((heavy, another));
++    }
++
++    #[test]
++    fn queued_stage_rechecks_pressure_on_wake_and_can_join_after_recovery() {
++        use std::sync::{
++            atomic::{AtomicBool, Ordering},
++            mpsc,
++        };
++        use std::time::Duration;
++
++        let slots = Slots::default();
++        let free = Some(44 << 30);
++        let first = slots.acquire(887_779, MAX, || free);
++        let recovered = AtomicBool::new(false);
++        let (tx, rx) = mpsc::channel();
++        let timeout = Duration::from_secs(3);
++        std::thread::scope(|scope| {
++            scope.spawn(|| {
++                let _second = slots.acquire(892_640, MAX, || {
++                    if recovered.load(Ordering::Acquire) {
++                        free
++                    } else {
++                        tx.send(false).unwrap();
++                        None
++                    }
++                });
++                tx.send(true).unwrap();
++            });
++            // The waiting task must clamp the cap both on arrival and
++            // again if memory falls before it can use a newly opened slot.
++            for retry in 0..2 {
++                assert!(!rx.recv_timeout(timeout).unwrap());
++                assert_eq!(slots.limit(), 1);
++                if retry == 1 {
++                    recovered.store(true, Ordering::Release);
++                }
++                slots.set_limit(3);
++            }
++            assert!(rx.recv_timeout(timeout).unwrap());
++            drop(first);
++        });
++    }
++
++    #[test]
++    fn a_smaller_window_accounts_for_older_requests_in_high_slots() {
++        let mut state = State {
++            limit: 8,
++            ..State::default()
++        };
++        for i in 0..8 {
++            assert_eq!(state.reserve(1), Some(i));
++        }
++        assert_eq!(state.reserve(1), None);
++        state.limit = 2;
++        state.busy[..6].fill(0);
++        assert_eq!(state.reserve(1), None);
++        state.busy[7] = 0;
++        assert_eq!(state.reserve(1), Some(0));
++        assert!(state.full());
++    }
++
++    #[test]
++    fn eight_permits_are_returned_before_an_exclusive_stage_runs() {
++        let slots = Slots::default();
++        slots.set_limit(usize::MAX);
++        assert_eq!(slots.limit(), MAX);
++        let mut active = Vec::new();
++        for n in 0..MAX {
++            let permit = slots.acquire(1, 1, || None);
++            assert_eq!(permit.slot, n);
++            active.push(permit);
++        }
++        assert!(slots.full());
++        drop(active);
++        let alone = slots.acquire(EXTRA_LARGE, MAX, || Some(52 << 30));
++        assert!(slots.full());
++        slots.set_limit(4);
++        assert!(slots.full());
++        drop(alone);
++        assert!(!slots.full());
++    }
++
++    #[test]
++    fn parallel_mode_allows_the_observed_stages_but_keeps_a_memory_guard() {
++        for words in [LARGE, 252_151, 813_614, 878_153] {
++            assert!(exclusive(words, 1, || Some(52 << 30)));
++            assert!(!exclusive(words, 2, || Some(52 << 30)));
++            assert!(exclusive(words, 2, || Some(HEADROOM - 1)));
++            assert!(exclusive(words, 2, || None));
++            assert!(!exclusive(words, MAX, || None));
++        }
++        assert!(exclusive(EXTRA_LARGE, 2, || Some(52 << 30)));
++        assert!(exclusive(EXTRA_LARGE, MAX, || Some(52 << 30)));
++        assert!(!exclusive(LARGE - 1, 1, || None));
++    }
++
++    #[test]
++    fn a_long_stage_does_not_block_reuse_of_the_first_free_pipe() {
++        let slots = Slots::default();
++        let first = slots.acquire(1, 1, || None);
++        let second = slots.acquire(1, 1, || None);
++        assert!(slots.full());
++        let released = first.slot;
++        drop(first);
++        assert!(!slots.full());
++        let next = slots.acquire(1, 1, || None);
++        assert_eq!(next.slot, released);
++        assert_ne!(next.slot, second.slot);
++        drop((next, second));
++        let alone = slots.acquire(EXTRA_LARGE, MAX, || Some(52 << 30));
++        assert!(slots.full());
++        drop(alone);
++        assert!(!slots.full());
++    }
++
++    #[test]
++    fn a_waiting_exclusive_stage_cannot_be_starved_by_more_small_ones() {
++        let mut state = State::default();
++        let first = state.reserve(1).unwrap();
++        state.waiting_exclusive = 1;
++        assert!(state.reserve(MAX).is_none());
++        assert!(state.reserve(1).is_none());
++        state.busy[first] = 0;
++        assert_eq!(state.reserve(MAX), Some(0));
++    }
++}
+diff --git a/crates/pengvin-gpu/src/d3d12x/precompile/spirv_opt.rs b/crates/pengvin-gpu/src/d3d12x/precompile/spirv_opt.rs
+new file mode 100644
+index 0000000..440fc0a
+--- /dev/null
++++ b/crates/pengvin-gpu/src/d3d12x/precompile/spirv_opt.rs
+@@ -0,0 +1,137 @@
++//! Validate and rework the original SPIR-V for isolated AMD compute jobs.
++//! The helper feeds SPIRV-Tools over pipes. No game data is saved or uploaded.
++use std::io::{self, Write};
++use std::path::Path;
++use std::process::{Command, Stdio};
++
++#[cfg(windows)]
++pub(super) fn path() -> std::path::PathBuf {
++    pengvin_core::paths::home().join("deps/spirv-tools/spirv-opt.exe")
++}
++
++pub(super) fn optimize(tool: &Path, input: &[u8], compact_shadow: bool) -> io::Result<Vec<u32>> {
++    let mut cmd = Command::new(tool);
++    #[cfg(windows)]
++    {
++        use std::os::windows::process::CommandExt;
++        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
++    }
++    // No relaxed math, loop unrolling or binding changes. Validate the
++    // input and each pass. A rejected module never goes to the driver.
++    cmd.args([
++        "--target-env=vulkan1.4",
++        "--scalar-block-layout",
++        "--preserve-bindings",
++        "--preserve-spec-constants",
++    ]);
++    // The compact shadow translation already promotes registers across
++    // basic blocks. Rewriting SSA again grew the old module by 128417
++    // words. Only renumber IDs here, preserving its control flow.
++    if !compact_shadow {
++        cmd.args([
++            "--eliminate-dead-branches",
++            "--merge-blocks",
++            "--eliminate-local-single-block",
++            "--eliminate-local-single-store",
++            "--ssa-rewrite",
++            "--eliminate-dead-code-aggressive",
++            "--cfg-cleanup",
++        ]);
++    }
++    let mut child = cmd
++        .args(["--compact-ids", "--validate-after-all", "-o", "-", "-"])
++        .stdin(Stdio::piped())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::piped())
++        .spawn()?;
++    let mut stdin = child.stdin.take().unwrap();
++    let (out, write) = std::thread::scope(|scope| {
++        let sent = scope.spawn(move || stdin.write_all(input));
++        (child.wait_with_output(), sent.join().unwrap())
++    });
++    let out = out?;
++    if !out.status.success() {
++        let message = String::from_utf8_lossy(&out.stderr)
++            .split_whitespace()
++            .take(80)
++            .collect::<Vec<_>>()
++            .join(" ");
++        let kind = if out.status.code() == Some(1) && message.contains("error:") {
++            io::ErrorKind::InvalidData
++        } else {
++            io::ErrorKind::Other
++        };
++        return Err(io::Error::new(
++            kind,
++            format!("spirv-opt {}: {message}", out.status),
++        ));
++    }
++    write?;
++    let (chunks, tail) = out.stdout.as_chunks::<4>();
++    if !tail.is_empty() || chunks.len() < 5 || chunks[0] != 0x07230203u32.to_le_bytes() {
++        return Err(io::Error::other("invalid SPIRV-Tools output"));
++    }
++    Ok(chunks.iter().copied().map(u32::from_le_bytes).collect())
++}
++
++// A minimal Vulkan compute shader with a noncompact ID range. Include
++// newline and EOF bytes so that Windows text-mode pipes cannot pass.
++pub(super) fn check(tool: &Path) -> io::Result<()> {
++    let words = [
++        0x07230203u32,
++        0x00010600,
++        0,
++        27,
++        0,
++        0x20011,
++        1, // Shader
++        0x3000e,
++        0,
++        1, // Logical GLSL450
++        0x5000f,
++        5,
++        10,
++        0x6e69616d,
++        0, // GLCompute main
++        0x60010,
++        10,
++        17,
++        1,
++        1,
++        1,
++        0x20013,
++        1,
++        0x30021,
++        2,
++        1,
++        0x50036,
++        1,
++        10,
++        0,
++        2,
++        0x200f8,
++        26,
++        0x100fd,
++        0x10038,
++    ];
++    let input: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
++    for shadow in [false, true] {
++        let result = optimize(tool, &input, shadow)?;
++        if result[3] >= words[3] || (shadow && result.len() != words.len()) {
++            return Err(io::Error::other("unexpected SPIRV-Tools compaction"));
++        }
++        if !matches!(optimize(tool, &input[..input.len()-4], shadow), Err(e) if e.kind() == io::ErrorKind::InvalidData)
++        {
++            return Err(io::Error::other(
++                "incomplete SPIR-V did not produce a validation error",
++            ));
++        }
++    }
++    Ok(())
++}
++
++#[cfg(all(test, not(windows)))]
++#[test]
++fn checks_and_compacts_compute_spirv_over_binary_pipes() {
++    check(Path::new("spirv-opt")).unwrap();
++}
+diff --git a/crates/pengvin-gpu/src/d3d12x/precompile/windows.rs b/crates/pengvin-gpu/src/d3d12x/precompile/windows.rs
+index 945dae2..cf4b2f2 100644
+--- a/crates/pengvin-gpu/src/d3d12x/precompile/windows.rs
++++ b/crates/pengvin-gpu/src/d3d12x/precompile/windows.rs
+@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
+ 
+ use pengvin_linux::winapi;
+ 
+-fn cpu_time() -> Option<Duration> {
++mod display;
++pub(in crate::d3d12x) mod driver;
++
++fn cpu_time(process: winapi::HANDLE) -> Option<Duration> {
+     #[link(name = "kernel32")]
+     unsafe extern "system" {
+         fn GetProcessTimes(
+@@ -17,11 +20,11 @@ fn cpu_time() -> Option<Duration> {
+         ) -> i32;
+     }
+     let (mut created, mut exited, mut kernel, mut user) = (0, 0, 0, 0);
+-    // SAFETY: the pseudo-handle is for this process and the four FILETIME
++    // SAFETY: the caller holds a live process handle and the four FILETIME
+     // outputs each have two consecutive 32-bit words.
+     let ok = unsafe {
+         GetProcessTimes(
+-            winapi::GetCurrentProcess(),
++            process,
+             &mut created,
+             &mut exited,
+             &mut kernel,
+@@ -36,7 +39,9 @@ fn cpu_time() -> Option<Duration> {
+ pub fn check_windows_workers() -> Result<usize, String> {
+     use super::compiler;
+     use std::sync::mpsc;
+-    cpu_time().ok_or("GetProcessTimes unavailable")?;
++    cpu_time(unsafe { winapi::GetCurrentProcess() }).ok_or("GetProcessTimes unavailable")?;
++    display::check()?;
++    driver::check().map_err(|e| format!("shader helper pipe test: {e}"))?;
+     compiler::full_width();
+     let workers = compiler::workers();
+     let (tx, rx) = mpsc::channel();
+@@ -88,6 +93,7 @@ impl Drop for Active {
+ pub(super) struct Meter {
+     at: Instant,
+     cpu: Option<Duration>,
++    imported: usize,
+     done: usize,
+ }
+ 
+@@ -95,7 +101,8 @@ impl Meter {
+     pub(super) fn new() -> Self {
+         Self {
+             at: Instant::now(),
+-            cpu: cpu_time(),
++            cpu: cpu_time(unsafe { winapi::GetCurrentProcess() }).map(|cpu| cpu + driver::cpu_time()),
++            imported: driver::imported(),
+             done: 0,
+         }
+     }
+@@ -113,15 +120,19 @@ impl Meter {
+             }
+             None => "unknown".to_owned(),
+         };
++        if phase == "compile" {
++            driver::adjust(next.imported.saturating_sub(self.imported));
++        }
+         let held = super::super::objects::warm::checkpoint_plan();
+         note(&format!(
+-            "Windows shaders: phase={phase} pid={} CPU={cpu} jobs/s={:.1} translating={} driver={} binary={} waiting_for_stage={} held={held}",
++            "Windows shaders: phase={phase} pid={} CPU={cpu} jobs/s={:.1} translating={} driver={} binary={} waiting_for_stage={} held={held} {}",
+             std::process::id(),
+             done.saturating_sub(self.done) as f64 / seconds,
+             TRANSLATING.load(Ordering::Relaxed),
+             DRIVER.load(Ordering::Relaxed),
+             BINARY.load(Ordering::Relaxed),
+             WAITING.load(Ordering::Relaxed),
++            driver::stats(),
+         ));
+         *self = Self { done, ..next };
+     }
+diff --git a/crates/pengvin-gpu/src/d3d12x/precompile/windows/display.rs b/crates/pengvin-gpu/src/d3d12x/precompile/windows/display.rs
+new file mode 100644
+index 0000000..8a17504
+--- /dev/null
++++ b/crates/pengvin-gpu/src/d3d12x/precompile/windows/display.rs
+@@ -0,0 +1,83 @@
++//! Only watch new Display 4101 notifications during this pass. No history
++//! is queried. A blocked System channel does not disable Vulkan error checks.
++use pengvin_linux::winapi::{DWORD, HANDLE, LPCWSTR};
++use std::ptr::null_mut;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++static RESET: AtomicBool = AtomicBool::new(false);
++
++#[link(name = "wevtapi")]
++unsafe extern "system" {
++    fn EvtSubscribe(
++        session: HANDLE,
++        signal: HANDLE,
++        channel: LPCWSTR,
++        query: LPCWSTR,
++        bookmark: HANDLE,
++        context: HANDLE,
++        callback: extern "system" fn(DWORD, HANDLE, HANDLE) -> DWORD,
++        flags: DWORD,
++    ) -> HANDLE;
++    fn EvtClose(handle: HANDLE) -> i32;
++}
++
++extern "system" fn notify(action: DWORD, _: HANDLE, _: HANDLE) -> DWORD {
++    // EvtSubscribeActionDeliver. The event handle belongs to Windows.
++    if action == 1 {
++        RESET.store(true, Ordering::Release);
++    }
++    0
++}
++
++pub(super) struct Watch(HANDLE);
++
++impl Watch {
++    pub(super) fn start() -> std::io::Result<Self> {
++        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
++        let channel = wide("System");
++        let query = wide("*[System[Provider[@Name='Display'] and (EventID=4101)]]");
++        // SAFETY: both strings live through EvtSubscribe. The callback
++        // only uses a static atomic. 1 = EvtSubscribeToFutureEvents.
++        let handle = unsafe {
++            EvtSubscribe(
++                null_mut(),
++                null_mut(),
++                channel.as_ptr(),
++                query.as_ptr(),
++                null_mut(),
++                null_mut(),
++                notify,
++                1,
++            )
++        };
++        if handle.is_null() {
++            return Err(std::io::Error::last_os_error());
++        }
++        Ok(Self(handle))
++    }
++}
++
++impl Drop for Watch {
++    fn drop(&mut self) {
++        // SAFETY: a Watch exclusively owns a successful subscription.
++        unsafe { EvtClose(self.0) };
++    }
++}
++
++pub(super) fn reset() -> bool {
++    RESET.load(Ordering::Acquire)
++}
++
++pub(super) fn check() -> Result<(), String> {
++    // This is a separate CPU-only process. Simulate the callback, without
++    // inducing a real reset or publishing any system events.
++    notify(0, null_mut(), null_mut());
++    if reset() {
++        return Err("an event subscription error was mistaken for a display reset".into());
++    }
++    notify(1, null_mut(), null_mut());
++    if !RESET.swap(false, Ordering::AcqRel) {
++        return Err("display recovery notification missed".into());
++    }
++    Ok(())
++}
+diff --git a/crates/pengvin-gpu/src/d3d12x/precompile/windows/driver.rs b/crates/pengvin-gpu/src/d3d12x/precompile/windows/driver.rs
+new file mode 100644
+index 0000000..f59d74a
+--- /dev/null
++++ b/crates/pengvin-gpu/src/d3d12x/precompile/windows/driver.rs
+@@ -0,0 +1,914 @@
++//! The 16 CPU workers share a small number of driver processes. An
++//! interrupted request must never replay in the process holding the cache.
++use super::super::{amd, spirv_opt};
++use std::io::{self, Read, Write};
++use std::os::windows::io::AsRawHandle;
++use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
++use std::sync::Mutex;
++use std::sync::atomic::AtomicBool;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::{LazyLock, OnceLock};
++use std::time::{Duration, Instant};
++
++use crate::d3d12x::backend::{IndexedCompiler, ShaderCode, ShaderObjectDesc, VkBackend};
++use crate::d3d12x::object_store::ObjectStoreIdentity;
++use crate::vk::ffi::VkShaderEXT;
++
++pub const DRIVER_COMMAND: &str = "--windows-shader-worker";
++const MAX_BYTES: usize = 64 << 20;
++const HELLO: &[u8; 4] = b"PVD3";
++// Outside the binary length range. Only confirmed access violations
++// after an isolated submission can be handled as a single failed job.
++const SUBMITTING: u32 = u32::MAX;
++const REJECTED: u32 = u32::MAX - 1;
++const ACCESS_VIOLATION: u32 = 0xc0000005;
++
++// Keep the shadow job exclusive even when the new translation is much
++// smaller. Never pad the actual module or change the reported word count.
++fn admission_words(words: usize, shadow: bool) -> usize {
++    if shadow {
++        words.max(amd::EXTRA_LARGE)
++    } else {
++        words
++    }
++}
++
++fn isolated_compute(stage: u32, words: usize, shadow: bool) -> bool {
++    stage == crate::vk::ffi::VK_SHADER_STAGE_COMPUTE_BIT
++        && admission_words(words, shadow) >= amd::EXTRA_LARGE
++}
++
++// One Pass per step process. Never hold PROCESSES during compilation.
++static PIPES: [Mutex<Option<Pipe>>; amd::MAX] = [const { Mutex::new(None) }; amd::MAX];
++static SLOTS: LazyLock<amd::Slots> = LazyLock::new(amd::Slots::default);
++static LARGE_LIMIT: AtomicUsize = AtomicUsize::new(1);
++static OVERLAPS: AtomicUsize = AtomicUsize::new(0);
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Mode {
++    Exclusive,
++    Paired,
++    Auto,
++}
++
++impl Mode {
++    fn requested() -> Self {
++        match std::env::var("PENGVIN_WIN10_PARALLEL").as_deref() {
++            Ok("auto") => Self::Auto,
++            Ok("1" | "2") => Self::Paired,
++            _ => Self::Exclusive,
++        }
++    }
++
++    fn name(self) -> &'static str {
++        match self {
++            Self::Exclusive => "exclusive",
++            Self::Paired => "paired",
++            Self::Auto => "auto",
++        }
++    }
++
++    fn widths(self, workers: usize, available: Option<u64>) -> (usize, usize) {
++        match self {
++            Self::Exclusive => (1, 2),
++            Self::Paired => (2, 2),
++            Self::Auto => (
++                workers.clamp(1, amd::MAX),
++                amd::ceiling(workers, available).min(4),
++            ),
++        }
++    }
++}
++
++fn headroom() -> Option<u64> {
++    super::super::windows_memory().map(|(ram, commit)| ram.min(commit))
++}
++
++// The scheduler can prepare up to the ceiling. The slot pool separately
++// bounds actual driver calls, including calls after a memory cutback.
++pub(in crate::d3d12x::precompile) fn large_limit() -> usize {
++    LARGE_LIMIT.load(Ordering::Acquire)
++}
++
++pub(super) fn imported() -> usize {
++    IMPORTS.load(Ordering::Relaxed)
++}
++
++pub(super) fn adjust(imports: usize) {
++    let limit = large_limit();
++    if limit <= 2 || failure().is_some() {
++        return;
++    }
++    SLOTS.update_limit(|current| {
++        let cap = amd::ceiling(limit, headroom());
++        amd::next_limit(current, cap, imports, QUEUED.load(Ordering::Relaxed))
++    });
++}
++
++static ACTIVE: AtomicBool = AtomicBool::new(false);
++static FAILED: OnceLock<String> = OnceLock::new();
++// One precompile pass per process. Let unrelated jobs finish after one
++// isolated failure, but never replay its SPIR-V or bless a partial plan.
++static DEFERRED: OnceLock<([u8; 32], String)> = OnceLock::new();
++
++pub(in crate::d3d12x::precompile) fn deferred() -> Option<&'static str> {
++    DEFERRED.get().map(|(_, why)| why.as_str())
++}
++
++fn blocked(key: &[u8; 32]) -> Option<&'static str> {
++    DEFERRED
++        .get()
++        .filter(|(failed, _)| failed == key)
++        .map(|(_, why)| why.as_str())
++}
++static QUEUED: AtomicUsize = AtomicUsize::new(0);
++
++pub(in crate::d3d12x::precompile) struct Pass {
++    _watch: Option<super::display::Watch>,
++}
++
++impl Pass {
++    pub(in crate::d3d12x::precompile) fn start(
++        workers: usize,
++        note: &mut impl FnMut(&str),
++    ) -> Self {
++        let watch = super::display::Watch::start()
++            .map_err(|e| {
++                note(&format!("Windows Display 4101 watch unavailable: {e}"));
++            })
++            .ok();
++        // Do not relax the default if display reset monitoring is unavailable.
++        let mode = if watch.is_some() {
++            Mode::requested()
++        } else {
++            Mode::Exclusive
++        };
++        let (max_large, initial) = mode.widths(workers, headroom());
++        LARGE_LIMIT.store(max_large, Ordering::Release);
++        SLOTS.set_limit(initial);
++        ACTIVE.store(true, Ordering::Release);
++        note(&format!(
++            "Windows AMD shader helpers: large_mode={} limit={initial} max_large={max_large} Display 4101 watch={}",
++            mode.name(),
++            watch.is_some()
++        ));
++        Self { _watch: watch }
++    }
++}
++
++impl Drop for Pass {
++    fn drop(&mut self) {
++        for slot in &PIPES {
++            drop(slot.lock().unwrap_or_else(|e| e.into_inner()).take());
++        }
++        ACTIVE.store(false, Ordering::Release);
++        LARGE_LIMIT.store(1, Ordering::Release);
++        SLOTS.set_limit(2);
++    }
++}
++
++pub(in crate::d3d12x) fn failure() -> Option<&'static str> {
++    if !ACTIVE.load(Ordering::Acquire) {
++        return None;
++    }
++    if super::display::reset() {
++        return Some("Windows reported display driver recovery (Event 4101)");
++    }
++    FAILED.get().map(String::as_str)
++}
++
++pub(in crate::d3d12x) fn lost_device() {
++    if ACTIVE.load(Ordering::Acquire) {
++        let _ = FAILED.set("VK_ERROR_DEVICE_LOST while creating a shader".into());
++    }
++}
++
++// Called by the controller, never the event callback. Closing the driver
++// processes also wakes blocked reads before the controller drains the pool.
++pub(in crate::d3d12x::precompile) fn cancel() {
++    for p in PROCESSES
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .iter_mut()
++    {
++        if matches!(p.child.try_wait(), Ok(None)) {
++            let _ = p.child.kill();
++        }
++    }
++}
++
++struct Process {
++    child: Child,
++    starting: Option<Instant>,
++    stage: Option<(Instant, u32, usize)>,
++}
++
++static PROCESSES: Mutex<Vec<Process>> = Mutex::new(Vec::new());
++static FINISHED: Mutex<Duration> = Mutex::new(Duration::ZERO);
++static IMPORTS: AtomicUsize = AtomicUsize::new(0);
++
++pub(super) fn cpu_time() -> Duration {
++    let mut processes = PROCESSES.lock().unwrap_or_else(|e| e.into_inner());
++    let mut total = *FINISHED.lock().unwrap_or_else(|e| e.into_inner());
++    for p in processes.iter_mut() {
++        total += super::cpu_time(p.child.as_raw_handle()).unwrap_or_default();
++        // An unresponsive driver during device creation must not block the
++        // pass. A shader already compiling has no such startup deadline.
++        if p.starting
++            .is_some_and(|t| t.elapsed() > Duration::from_secs(60))
++        {
++            let _ = p.child.kill();
++        }
++    }
++    total
++}
++
++pub(super) fn stats() -> String {
++    let processes = PROCESSES.lock().unwrap_or_else(|e| e.into_inner());
++    let memory = super::super::windows_memory();
++    let mib = |n: Option<u64>| n.map_or_else(|| "unknown".into(), |n| (n >> 20).to_string());
++    let mut text = format!(
++        "helpers={} limit={} units={}/{} headroom_mib={} ram_mib={} commit_mib={} imported={} driver_queue={} large_overlaps={} deferred={}",
++        processes.len(),
++        SLOTS.limit(),
++        SLOTS.load(),
++        amd::MAX,
++        mib(memory.map(|(ram, commit)| ram.min(commit))),
++        mib(memory.map(|(ram, _)| ram)),
++        mib(memory.map(|(_, commit)| commit)),
++        imported(),
++        QUEUED.load(Ordering::Relaxed),
++        OVERLAPS.load(Ordering::Relaxed),
++        usize::from(deferred().is_some())
++    );
++    for process in processes.iter() {
++        if let Some((start, stage, words)) = process.stage {
++            text.push_str(&format!(
++                " [pid={} stage={stage:#x} words={words} seconds={}]",
++                process.child.id(),
++                start.elapsed().as_secs()
++            ));
++        }
++    }
++    text
++}
++
++fn read_word(r: &mut impl Read) -> io::Result<u32> {
++    let mut bytes = [0; 4];
++    r.read_exact(&mut bytes)?;
++    Ok(u32::from_le_bytes(bytes))
++}
++
++fn read_block(r: &mut impl Read, size: usize) -> io::Result<Vec<u8>> {
++    if size == 0 || size > MAX_BYTES {
++        return Err(io::Error::other(format!(
++            "invalid shader block size {size}"
++        )));
++    }
++    let mut data = vec![0; size];
++    r.read_exact(&mut data)?;
++    Ok(data)
++}
++
++// The sampler generation only affects translation, already done in the
++// parent. Match the GPU, binary UUID, version, and entire descriptor ABI.
++fn fingerprint(identity: ObjectStoreIdentity) -> [u8; 32] {
++    let mut hash = blake3::Hasher::new();
++    identity.hash_device(&mut hash);
++    hash.update(&identity.layout);
++    *hash.finalize().as_bytes()
++}
++
++struct Pipe {
++    pid: u32,
++    tx: Option<ChildStdin>,
++    rx: ChildStdout,
++    ready: bool,
++    submitting: bool,
++    rejected: bool,
++}
++
++impl Pipe {
++    fn start(device: u32, expected: [u8; 32]) -> io::Result<Self> {
++        let mut child = Command::new(std::env::current_exe()?)
++            .arg(DRIVER_COMMAND)
++            .stdin(Stdio::piped())
++            .stdout(Stdio::piped())
++            .spawn()?;
++        let mut pipe = Self {
++            pid: child.id(),
++            tx: child.stdin.take(),
++            rx: child.stdout.take().unwrap(),
++            ready: false,
++            submitting: false,
++            rejected: false,
++        };
++        PROCESSES
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .push(Process {
++                child,
++                starting: Some(Instant::now()),
++                stage: None,
++            });
++        let tx = pipe.tx.as_mut().unwrap();
++        tx.write_all(HELLO)?;
++        tx.write_all(&device.to_le_bytes())?;
++        let mut reply = [0; 32];
++        pipe.rx.read_exact(&mut reply)?;
++        if reply != expected {
++            return Err(io::Error::other(
++                "Vulkan shader binary or layout identity mismatch",
++            ));
++        }
++        let mut processes = PROCESSES.lock().unwrap_or_else(|e| e.into_inner());
++        processes
++            .iter_mut()
++            .find(|p| p.child.id() == pipe.pid)
++            .unwrap()
++            .starting = None;
++        pipe.ready = true;
++        Ok(pipe)
++    }
++
++    fn request(
++        &mut self,
++        desc: &ShaderObjectDesc,
++        words: &[u32],
++        shadow: bool,
++    ) -> io::Result<Vec<u8>> {
++        let len = std::mem::size_of_val(words);
++        if len == 0 || len > MAX_BYTES {
++            return Err(io::Error::other("SPIR-V size outside pipe limits"));
++        }
++        self.ready = false;
++        self.submitting = false;
++        self.rejected = false;
++        let tx = self.tx.as_mut().unwrap();
++        for value in [
++            len as u32,
++            desc.stage,
++            desc.next_stage,
++            desc.flags,
++            desc.required_subgroup_size.unwrap_or(0),
++            u32::from(shadow),
++        ] {
++            tx.write_all(&value.to_le_bytes())?;
++        }
++        // SAFETY: all bytes of these initialized u32s are readable. Both
++        // ends are the same Windows x64 executable (little endian).
++        tx.write_all(unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), len) })?;
++        let mut size = read_word(&mut self.rx)?;
++        if size == SUBMITTING {
++            self.submitting = true;
++            size = read_word(&mut self.rx)?;
++        }
++        if size == 0 || size == REJECTED {
++            let n = read_word(&mut self.rx)?;
++            let why = read_block(&mut self.rx, n as usize)?;
++            self.rejected = size == REJECTED && !self.submitting;
++            return Err(io::Error::other(String::from_utf8_lossy(&why).into_owned()));
++        }
++        let binary = read_block(&mut self.rx, size as usize)?;
++        self.ready = true;
++        self.submitting = false;
++        Ok(binary)
++    }
++}
++
++impl Pipe {
++    fn finish(&mut self) -> Option<u32> {
++        let mut processes = PROCESSES.lock().unwrap_or_else(|e| e.into_inner());
++        let i = processes.iter().position(|p| p.child.id() == self.pid)?;
++        let mut child = processes.swap_remove(i).child;
++        *FINISHED.lock().unwrap_or_else(|e| e.into_inner()) +=
++            super::cpu_time(child.as_raw_handle()).unwrap_or_default();
++        drop(processes);
++        if self.ready {
++            let _ = self.tx.as_mut().unwrap().write_all(&0u32.to_le_bytes());
++        }
++        drop(self.tx.take());
++        // SAFETY: child owns the live process handle throughout the wait.
++        // Give a worker time to close normally, even after a driver error.
++        let status =
++            unsafe { pengvin_linux::winapi::WaitForSingleObject(child.as_raw_handle(), 3000) };
++        if status != pengvin_linux::winapi::WAIT_OBJECT_0 {
++            let _ = child.kill();
++        }
++        let code = child.wait().ok()?.code()? as u32;
++        if code != 0 {
++            eprintln!("Windows shader helper pid={} exit=0x{code:08x}", self.pid);
++        }
++        Some(code)
++    }
++}
++
++impl Drop for Pipe {
++    fn drop(&mut self) {
++        if self.tx.is_some() {
++            self.finish();
++        }
++    }
++}
++
++fn isolate_error(
++    pipe: &mut Option<Pipe>,
++    key: &[u8; 32],
++    stage: u32,
++    words: usize,
++    shadow: bool,
++    error: &io::Error,
++) -> String {
++    let pid = pipe.as_ref().map_or(0, |p| p.pid);
++    let mut why = format!(
++        "Windows shader helper pid={pid} stage={stage:#x} words={words} key={} stopped: {error}",
++        super::super::hex(key)
++    );
++    if isolated_compute(stage, words, shadow)
++        && let Some(mut worker) = pipe.take()
++    {
++        let code = worker.finish();
++        let violation = worker.submitting && code == Some(ACCESS_VIOLATION);
++        let rejected = worker.rejected && code == Some(0);
++        if violation {
++            why.push_str(" (0xc0000005 during driver submission)");
++        }
++        if (violation || rejected)
++            && failure().is_none()
++            && !super::display::reset()
++            && DEFERRED.set((*key, why.clone())).is_ok()
++        {
++            eprintln!("Windows isolated shader deferred; continuing other jobs: {why}");
++            return why;
++        }
++    }
++    // Includes errors before the driver call, unconfirmed EOF, failed
++    // imports, device loss, and a second distinct isolated failure.
++    let _ = FAILED.set(why.clone());
++    why
++}
++
++fn run_limited<T>(
++    words: usize,
++    available: impl Fn() -> Option<u64>,
++    run: impl FnOnce(&mut Option<Pipe>) -> T,
++) -> T {
++    let waiting = super::active(&QUEUED);
++    let permit = SLOTS.acquire(words, large_limit(), available);
++    let mut pipe = PIPES[permit.slot].lock().unwrap_or_else(|e| e.into_inner());
++    drop(waiting);
++    run(&mut pipe)
++}
++
++fn exchange(
++    pipe: &mut Option<Pipe>,
++    device: u32,
++    expected: [u8; 32],
++    desc: &ShaderObjectDesc,
++    words: &[u32],
++    shadow: bool,
++) -> io::Result<Vec<u8>> {
++    // Very large stages get a clean driver instance and the entire pool.
++    // Do not retry a failed driver call, even when it ran in isolation.
++    if admission_words(words.len(), shadow) >= amd::EXTRA_LARGE {
++        drop(pipe.take());
++    }
++    if pipe.is_none() {
++        *pipe = Some(Pipe::start(device, expected)?);
++    }
++    let pipe = pipe.as_mut().unwrap();
++    let pid = pipe.pid;
++    let mark = |stage: Option<(Instant, u32, usize)>| {
++        let mut processes = PROCESSES.lock().unwrap_or_else(|e| e.into_inner());
++        if stage.is_some()
++            && words.len() >= amd::LARGE
++            && processes
++                .iter()
++                .any(|p| p.stage.is_some_and(|(_, _, n)| n >= amd::LARGE))
++        {
++            OVERLAPS.fetch_add(1, Ordering::Relaxed);
++        }
++        if let Some(p) = processes.iter_mut().find(|p| p.child.id() == pid) {
++            p.stage = stage;
++        }
++    };
++    if let Some(why) = failure() {
++        return Err(io::Error::other(why));
++    }
++    mark(Some((Instant::now(), desc.stage, words.len())));
++    let binary = pipe.request(desc, words, shadow);
++    mark(None);
++    binary
++}
++
++pub(in crate::d3d12x) fn compile(
++    vk: &VkBackend,
++    desc: &ShaderObjectDesc,
++    key: &[u8; 32],
++    shadow: bool,
++) -> Result<Option<(VkShaderEXT, Vec<u8>)>, String> {
++    if !ACTIVE.load(Ordering::Acquire) {
++        return Ok(None);
++    }
++    let ShaderCode::Spirv(words) = desc.code else {
++        return Ok(None);
++    };
++    let identity = vk.object_store.identity;
++    run_limited(admission_words(words.len(), shadow), headroom, |pipe| {
++        if let Some(why) = failure().or_else(|| blocked(key)) {
++            return Err(why.to_owned());
++        }
++        let result = vk
++            .compile_stage(words, || {
++                exchange(
++                    pipe,
++                    identity.device.1,
++                    fingerprint(identity),
++                    desc,
++                    words,
++                    shadow,
++                )
++            })
++            .and_then(|binary| {
++                if let Some(why) = failure() {
++                    return Err(io::Error::other(why));
++                }
++                let imported = ShaderObjectDesc {
++                    code: ShaderCode::Binary(&binary),
++                    ..*desc
++                };
++                let shader = vk
++                    .create_shader_object(&imported)
++                    .map_err(|e| io::Error::other(String::from(e)))?;
++                Ok((shader, binary))
++            });
++        match result {
++            Ok(made) => {
++                IMPORTS.fetch_add(1, Ordering::Relaxed);
++                if shadow {
++                    eprintln!(
++                        "Windows AMD shadow Cs-c62f8300 imported words={}",
++                        words.len()
++                    );
++                }
++                if admission_words(words.len(), shadow) >= amd::EXTRA_LARGE {
++                    eprintln!(
++                        "Windows AMD isolated import OK words={} key={}",
++                        words.len(),
++                        super::super::hex(key)
++                    );
++                }
++                Ok(Some(made))
++            }
++            Err(error) => Err(isolate_error(
++                pipe,
++                key,
++                desc.stage,
++                words.len(),
++                shadow,
++                &error,
++            )),
++        }
++    })
++}
++
++// Called before the logging and launcher code. stdout is a binary pipe.
++pub fn serve() -> io::Result<()> {
++    let mut rx = io::stdin().lock();
++    let mut tx = io::stdout().lock();
++    let mut hello = [0; 4];
++    rx.read_exact(&mut hello)?;
++    if &hello != HELLO {
++        return Err(io::Error::other("unexpected shader protocol"));
++    }
++    let device = read_word(&mut rx)?;
++    let compiler = if device == 0 {
++        // CPU-only smoke test. No Vulkan loader or graphics card required.
++        tx.write_all(&[0; 32])?;
++        None
++    } else {
++        let mut settings = crate::settings::Settings::for_tools();
++        settings.card = Some(crate::settings::Card {
++            vendor: 0x1002,
++            device,
++        });
++        crate::settings::install(settings);
++        let compiler = IndexedCompiler::new().map_err(io::Error::other)?;
++        tx.write_all(&fingerprint(compiler.identity))?;
++        Some(compiler)
++    };
++    tx.flush()?;
++    loop {
++        let len = match read_word(&mut rx) {
++            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
++            other => other?,
++        };
++        if len == 0 {
++            return Ok(());
++        }
++        if !len.is_multiple_of(4) {
++            return Err(io::Error::other("unaligned shader block"));
++        }
++        let stage = read_word(&mut rx)?;
++        let next_stage = read_word(&mut rx)?;
++        let flags = read_word(&mut rx)?;
++        let subgroup = read_word(&mut rx)?;
++        let shadow = match read_word(&mut rx)? {
++            0 => false,
++            1 if stage == crate::vk::ffi::VK_SHADER_STAGE_COMPUTE_BIT => true,
++            _ => return Err(io::Error::other("invalid shader preparation mode")),
++        };
++        let data = read_block(&mut rx, len as usize)?;
++        let binary = if let Some(compiler) = &compiler {
++            let original = data.len() / 4;
++            let start = Instant::now();
++            let words = if isolated_compute(stage, original, shadow) {
++                if shadow {
++                    eprintln!(
++                        "Windows AMD shadow Cs-c62f8300 compact translation words={original} previous=1285061"
++                    );
++                }
++                let result = spirv_opt::optimize(&spirv_opt::path(), &data, shadow);
++                let words = match result {
++                    Ok(words) => words,
++                    Err(error) => {
++                        let tag = if error.kind() == io::ErrorKind::InvalidData {
++                            REJECTED
++                        } else {
++                            0
++                        };
++                        let why = format!("SPIRV-Tools: {error} (check deps/spirv-tools)");
++                        tx.write_all(&tag.to_le_bytes())?;
++                        tx.write_all(&(why.len() as u32).to_le_bytes())?;
++                        tx.write_all(why.as_bytes())?;
++                        tx.flush()?;
++                        return Ok(());
++                    }
++                };
++                eprintln!(
++                    "Windows AMD SPIRV-Tools validated pid={} words={original} submitted={} prepare_ms={}",
++                    std::process::id(),
++                    words.len(),
++                    start.elapsed().as_millis()
++                );
++                tx.write_all(&SUBMITTING.to_le_bytes())?;
++                tx.flush()?;
++                words
++            } else {
++                let mut words: Vec<_> = data
++                    .as_chunks::<4>()
++                    .0
++                    .iter()
++                    .map(|b| u32::from_le_bytes(*b))
++                    .collect();
++                if stage == crate::vk::ffi::VK_SHADER_STAGE_COMPUTE_BIT && original >= 768 * 1024 {
++                    let loops = pengvin_shader::spirv::compact_compute(&mut words);
++                    eprintln!(
++                        "Windows AMD compute pid={} words={original} submitted={} dont_unroll={loops} isolated=false prepare_ms={}",
++                        std::process::id(),
++                        words.len(),
++                        start.elapsed().as_millis()
++                    );
++                }
++                words
++            };
++            drop(data);
++            let desc = ShaderObjectDesc {
++                stage,
++                next_stage,
++                flags,
++                required_subgroup_size: (subgroup != 0).then_some(subgroup),
++                code: ShaderCode::Spirv(&words),
++            };
++            match compiler.compile(&desc, isolated_compute(stage, original, shadow)) {
++                Ok(binary) => binary,
++                Err(why) => {
++                    tx.write_all(&0u32.to_le_bytes())?;
++                    tx.write_all(&(why.len() as u32).to_le_bytes())?;
++                    tx.write_all(why.as_bytes())?;
++                    tx.flush()?;
++                    return Ok(());
++                }
++            }
++        } else {
++            if stage == 0 {
++                // CPU smoke test: simulate a helper exiting mid-request.
++                return Ok(());
++            }
++            if isolated_compute(stage, data.len() / 4, shadow) {
++                // CPU test only. Return a simulated status, never cause a fault.
++                tx.write_all(&SUBMITTING.to_le_bytes())?;
++                tx.flush()?;
++                std::process::exit(ACCESS_VIOLATION as i32);
++            }
++            if (stage, next_stage, flags, subgroup) != (1, 16, 0, 32) {
++                return Err(io::Error::other("stage metadata changed"));
++            }
++            data
++        };
++        if binary.is_empty() || binary.len() > MAX_BYTES {
++            return Err(io::Error::other("invalid shader binary size"));
++        }
++        tx.write_all(&(binary.len() as u32).to_le_bytes())?;
++        tx.write_all(&binary)?;
++        tx.flush()?;
++    }
++}
++
++pub(super) fn check() -> io::Result<()> {
++    let mut a = Pipe::start(0, [0; 32])?;
++    let mut b = Pipe::start(0, [0; 32])?;
++    let _ = cpu_time();
++    for (i, pipe) in [&mut a, &mut b].into_iter().enumerate() {
++        for n in [1, 65537] {
++            let words = vec![0x0a00ff80 + i as u32; n];
++            let desc = ShaderObjectDesc {
++                stage: 1,
++                next_stage: 16,
++                flags: 0,
++                required_subgroup_size: Some(32),
++                code: ShaderCode::Spirv(&words),
++            };
++            if pipe.request(&desc, &words, false)? != words[0].to_le_bytes().repeat(n) {
++                return Err(io::Error::other("shader pipe payload changed"));
++            }
++        }
++    }
++    let broken = ShaderObjectDesc {
++        stage: 0,
++        next_stage: 0,
++        flags: 0,
++        required_subgroup_size: None,
++        code: ShaderCode::Spirv(&[1]),
++    };
++    if a.request(&broken, &[1], false).is_ok() || a.ready {
++        return Err(io::Error::other("unexpected helper EOF accepted"));
++    }
++    drop((a, b));
++    let mode = Mode::requested();
++    let free = Some(52 << 30);
++    let (max_large, initial) = mode.widths(16, free);
++    let parallel = max_large > 1;
++    LARGE_LIMIT.store(max_large, Ordering::Release);
++    SLOTS.set_limit(initial);
++    run_limited(
++        878_153,
++        || free,
++        |_| {
++            if SLOTS.full() == parallel {
++                return Err(io::Error::other("unexpected large stage mode"));
++            }
++            Ok(())
++        },
++    )?;
++    run_limited(
++        878_153,
++        || None,
++        |_| {
++            if !SLOTS.full() {
++                return Err(io::Error::other("large shader was not exclusive"));
++            }
++            if mode == Mode::Auto {
++                if SLOTS.limit() != 1 {
++                    return Err(io::Error::other("missing memory cutback"));
++                }
++                SLOTS.update_limit(|n| amd::next_limit(n, amd::ceiling(max_large, free), 1, 15));
++                if SLOTS.full() {
++                    return Err(io::Error::other("shader stayed exclusive after recovery"));
++                }
++            }
++            Ok(())
++        },
++    )?;
++    SLOTS.set_limit(initial);
++    if mode == Mode::Auto {
++        for wanted in [6, 8] {
++            SLOTS.set_limit(amd::next_limit(
++                SLOTS.limit(),
++                amd::ceiling(max_large, free),
++                12,
++                10,
++            ));
++            if SLOTS.limit() != wanted {
++                return Err(io::Error::other("unexpected shader concurrency ramp"));
++            }
++        }
++    }
++    let width = SLOTS.limit();
++    if mode == Mode::Auto {
++        let tool = spirv_opt::path();
++        spirv_opt::check(&tool)?;
++        eprintln!("Windows SPIRV-Tools validation / binary pipes OK");
++
++        // Verify that one isolated exit closes its pipe and only blocks
++        // that stage. The next eight echo jobs must all be able to run.
++        // The fault must be isolated even below the size threshold.
++        let words = [0u32; 32];
++        let desc = ShaderObjectDesc {
++            stage: crate::vk::ffi::VK_SHADER_STAGE_COMPUTE_BIT,
++            next_stage: 0,
++            flags: 0,
++            required_subgroup_size: None,
++            code: ShaderCode::Spirv(&words),
++        };
++        let mut pipe = None;
++        let error = exchange(&mut pipe, 0, [0; 32], &desc, &words, true)
++            .expect_err("expected simulated helper exit");
++        let why = isolate_error(&mut pipe, &[1; 32], desc.stage, words.len(), true, &error);
++        if pipe.is_some()
++            || blocked(&[1; 32]) != Some(why.as_str())
++            || blocked(&[2; 32]).is_some()
++            || FAILED.get().is_some()
++        {
++            return Err(io::Error::other("failed to isolate the simulated exit"));
++        }
++        eprintln!("Windows isolated shader exit / no replay OK");
++        let first = SLOTS.acquire(1_193_304, max_large, || free);
++        let second = SLOTS.acquire(1_207_266, max_large, || free);
++        if !SLOTS.full() || SLOTS.load() != amd::MAX {
++            return Err(io::Error::other("large stage admission exceeded budget"));
++        }
++        drop((first, second));
++        for size in [
++            admission_words(1_285_061, false),
++            admission_words(words.len(), true),
++        ] {
++            let _isolated = SLOTS.acquire(size, max_large, || free);
++            if !SLOTS.full() || SLOTS.load() != amd::MAX {
++                return Err(io::Error::other("isolated stage did not own the pool"));
++            }
++        }
++        eprintln!("Windows compact shadow isolation OK");
++    }
++    eprintln!(
++        "Windows shader test: large_mode={} initial={initial} tested={width}",
++        mode.name()
++    );
++    std::thread::scope(|scope| {
++        let (tx, rx) = std::sync::mpsc::channel();
++        for _ in 0..width {
++            let tx = tx.clone();
++            scope.spawn(move || {
++                run_limited(
++                    if parallel { 878_153 } else { 1 },
++                    || free,
++                    |pipe| {
++                        let words = [0x07230203, 0xff0a];
++                        let desc = ShaderObjectDesc {
++                            stage: 1,
++                            next_stage: 16,
++                            flags: 0,
++                            required_subgroup_size: Some(32),
++                            code: ShaderCode::Spirv(&words),
++                        };
++                        if exchange(pipe, 0, [0; 32], &desc, &words, false)
++                            .ok()
++                            .as_deref()
++                            != Some([3, 2, 35, 7, 10, 255, 0, 0].as_slice())
++                        {
++                            return;
++                        }
++                        let (release, hold) = std::sync::mpsc::channel::<()>();
++                        if tx.send(release).is_ok() {
++                            let _ = hold.recv_timeout(Duration::from_secs(10));
++                        }
++                    },
++                )
++            });
++        }
++        drop(tx);
++        let mut active = Vec::new();
++        for _ in 0..width {
++            active.push(
++                rx.recv_timeout(Duration::from_secs(5))
++                    .map_err(io::Error::other)?,
++            );
++        }
++        if PIPES[..width].iter().any(|slot| slot.try_lock().is_ok())
++            || !SLOTS.full()
++            || PROCESSES.lock().unwrap_or_else(|e| e.into_inner()).len() != width
++        {
++            return Err(io::Error::other("shared compiler limit not enforced"));
++        }
++        Ok(())
++    })?;
++    drop(Pass { _watch: None });
++    ACTIVE.store(true, Ordering::Release);
++    lost_device();
++    let stopped = failure().is_some_and(|why| why.contains("VK_ERROR_DEVICE_LOST"));
++    ACTIVE.store(false, Ordering::Release);
++    if !stopped {
++        return Err(io::Error::other("device loss did not stop the pass"));
++    }
++    if Pipe::start(0, [1; 32]).is_ok()
++        || !PROCESSES
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .is_empty()
++    {
++        return Err(io::Error::other(
++            "shader identity mismatch or cleanup test failed",
++        ));
++    }
++    Ok(())
++}
+diff --git a/crates/pengvin-shader/src/spirv/compact.rs b/crates/pengvin-shader/src/spirv/compact.rs
+new file mode 100644
+index 0000000..c4dfb5b
+--- /dev/null
++++ b/crates/pengvin-shader/src/spirv/compact.rs
+@@ -0,0 +1,169 @@
++//! Final driver-side pass for large translated compute modules. Run after
++//! literal sampler patching, when offsets in the translation no longer matter.
++use super::{dead_code, gvn, mem2reg, ops::*, simplify};
++
++const DONT_UNROLL: u32 = 2;
++
++/// Reduce the work left to the Windows AMD compiler. Only for valid compute
++/// modules emitted by our builder. An unrelated generator is left untouched.
++/// Returns the number of loops for which unrolling was discouraged.
++pub fn compact_compute(words: &mut Vec<u32>) -> usize {
++    if !words.starts_with(&[SPIRV_MAGIC, SPIRV_VERSION_1_6, SPIRV_GENERATOR]) || words.len() < 5 {
++        return 0;
++    }
++    // Check framing before calling the translator's internal passes, which
++    // assume complete instructions and a known execution model.
++    let mut code = &words[5..];
++    let mut compute = false;
++    while let Some(&first) = code.first() {
++        let n = (first >> 16) as usize;
++        if n == 0 || n > code.len() {
++            return 0;
++        }
++        if first & 0xffff == OP_ENTRY_POINT {
++            if n < 4 || code[1] != EXEC_MODEL_GL_COMPUTE {
++                return 0;
++            }
++            compute = true;
++        }
++        code = &code[n..];
++    }
++    if !compute {
++        return 0;
++    }
++    // Not all compute translations enable the builder's SSA pass. Reuse
++    // its exact operations rather than relaxing floating-point rules.
++    let mut candidate = words.clone();
++    mem2reg::promote_function_vars(&mut candidate, None, false);
++    simplify::simplify_module(&mut candidate, None);
++    gvn::eliminate_redundant_pure(&mut candidate, None);
++    dead_code::drop_dead_code(&mut candidate, None);
++    if candidate.len() < words.len() {
++        *words = candidate;
++    }
++    // LoopControl is a hint. Never replace explicit loop controls or
++    // change the control flow, iteration count or synchronization.
++    let mut marked = 0;
++    for (at, op, len) in dead_code::instructions(words) {
++        if op == OP_LOOP_MERGE && len == 4 && words[at + 3] == LOOP_CONTROL_NONE {
++            words[at + 3] = DONT_UNROLL;
++            marked += 1;
++        }
++    }
++    marked
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::spirv::{
++        builder::SpirvBuilder,
++        tests::{assert_spirv_valid, instructions, words_to_bytes},
++    };
++
++    fn loop_module() -> Vec<u32> {
++        let mut b = SpirvBuilder::new(EXEC_MODEL_GL_COMPUTE, "main");
++        b.add_execution_mode(EXEC_MODE_LOCAL_SIZE, &[1, 1, 1]);
++        let ty = b.ty_u32();
++        let boolean = b.ty_bool();
++        let zero = b.const_u32(0);
++        let one = b.const_u32(1);
++        let bound = b.const_u32(64);
++        let entry = b.alloc_id();
++        b.enter_entry_block(entry);
++        let i = b.local_var_init(ty, zero);
++        let header = b.alloc_id();
++        let body = b.alloc_id();
++        let step = b.alloc_id();
++        let end = b.alloc_id();
++        b.branch(header);
++        b.label(header);
++        let current = b.load(ty, i);
++        let more = b.emit_res(OP_U_LESS_THAN, boolean, &[current, bound]);
++        b.loop_merge(end, step);
++        b.branch_cond(more, body, end);
++        b.label(body);
++        let next = b.emit_res(OP_I_ADD, ty, &[current, one]);
++        b.store(i, next);
++        b.branch(step);
++        b.label(step);
++        b.branch(header);
++        b.label(end);
++        let result = b.load(ty, i);
++        let ptr_ty = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, ty);
++        let addr = b.const_u64(0x2000);
++        let ptr = b.emit_res(OP_CONVERT_U_TO_PTR, ptr_ty, &[addr]);
++        b.store_aligned(ptr, result, 4);
++        b.ret();
++        b.finish(entry)
++    }
++
++    #[test]
++    fn promotes_a_counter_and_keeps_the_loop_and_device_write() {
++        let mut module = loop_module();
++        let original = module.len();
++        assert_spirv_valid(&words_to_bytes(&module));
++        assert_eq!(compact_compute(&mut module), 1);
++        assert!(module.len() < original);
++        assert_spirv_valid(&words_to_bytes(&module));
++        let count = |op| {
++            instructions(&module)
++                .filter(|i| i[0] & 0xffff == op)
++                .count()
++        };
++        assert_eq!(count(OP_PHI), 1);
++        assert_eq!(count(OP_STORE), 1);
++        assert_eq!(count(OP_LOOP_MERGE), 1);
++        let once = module.clone();
++        assert_eq!(compact_compute(&mut module), 0);
++        assert_eq!(module, once);
++    }
++
++    #[test]
++    fn validates_a_million_word_compute_module_before_and_after_compaction() {
++        let mut module = loop_module();
++        // Exercise the same size range as the largest failing compute
++        // module without a title file or a GPU. Write the counter back to
++        // itself many times through a private function variable.
++        let (at, _, _) = dead_code::instructions(&module)
++            .into_iter()
++            .find(|&(_, op, _)| op == OP_STORE)
++            .unwrap();
++        let store = [module[at], module[at + 1], module[at + 2]];
++        module.splice(at..at, (0..428_300).flat_map(|_| store));
++        assert!(module.len() > 1_250_000);
++        assert_spirv_valid(&words_to_bytes(&module));
++        assert_eq!(compact_compute(&mut module), 1);
++        assert!(module.len() < 1024);
++        assert_spirv_valid(&words_to_bytes(&module));
++    }
++
++    #[test]
++    fn incomplete_instructions_do_not_enter_the_passes() {
++        for tail in [0, 2 << 16] {
++            let mut module = loop_module();
++            module.push(tail);
++            let before = module.clone();
++            assert_eq!(compact_compute(&mut module), 0);
++            assert_eq!(module, before);
++        }
++    }
++
++    #[test]
++    fn respects_explicit_loop_controls_and_foreign_modules() {
++        let mut module = loop_module();
++        let (at, _, _) = dead_code::instructions(&module)
++            .into_iter()
++            .find(|&(_, op, _)| op == OP_LOOP_MERGE)
++            .unwrap();
++        module[at + 3] = 1; // Unroll
++        assert_eq!(compact_compute(&mut module), 0);
++        assert!(instructions(&module).any(|i| i[0] & 0xffff == OP_LOOP_MERGE && i[3] == 1));
++        assert_spirv_valid(&words_to_bytes(&module));
++        let mut foreign = loop_module();
++        foreign[2] = 0x80000;
++        let before = foreign.clone();
++        assert_eq!(compact_compute(&mut foreign), 0);
++        assert_eq!(before, foreign);
++    }
++}
+diff --git a/crates/pengvin-shader/src/spirv/mod.rs b/crates/pengvin-shader/src/spirv/mod.rs
+index f1f6795..c7ea4c9 100644
+--- a/crates/pengvin-shader/src/spirv/mod.rs
++++ b/crates/pengvin-shader/src/spirv/mod.rs
+@@ -1,4 +1,6 @@
+ mod builder;
++mod compact;
++pub use compact::compact_compute;
+ mod c2;
+ pub use c2::{SUN_BIAS_WORD, SUN_INSET, sun_caster_program, sun_mask_program};
+ mod cfg;
+diff --git a/crates/pengvin-vk/src/vk/context.rs b/crates/pengvin-vk/src/vk/context.rs
+index dbe9148..f374ac6 100644
+--- a/crates/pengvin-vk/src/vk/context.rs
++++ b/crates/pengvin-vk/src/vk/context.rs
+@@ -563,6 +563,18 @@ impl VkContext {
+     }
+ 
+     pub fn create() -> Result<Self, VkError> {
++        Self::create_device(true)
++    }
++
++    /// These processes create shader objects only. Keep the same Vulkan
++    /// features as the parent, without reserving another 128 GiB sparse
++    /// title address range and its upload resources per compiler.
++    #[cfg(windows)]
++    pub fn shader_compiler() -> Result<Self, VkError> {
++        Self::create_device(false)
++    }
++
++    fn create_device(title_memory: bool) -> Result<Self, VkError> {
+         let Selection {
+             lib,
+             inst,
+@@ -1574,7 +1586,7 @@ impl VkContext {
+         let mut queue_plan = plan_queues(
+             physical_device,
+             &inst,
+-            QueueFacts::of(driver_props.driverID, arena_wanted, compute_lanes),
++            QueueFacts::of(driver_props.driverID, title_memory && arena_wanted, compute_lanes),
+         )?;
+         let framegen_acquire_family = queue_plan.spare.filter(|_| compute_lanes && super::framegen::wanted());
+         if let Some(family) = framegen_acquire_family {
+diff --git a/scripts/stage-spirv-tools.ps1 b/scripts/stage-spirv-tools.ps1
+new file mode 100644
+index 0000000..fdebf0b
+--- /dev/null
++++ b/scripts/stage-spirv-tools.ps1
+@@ -0,0 +1,24 @@
++# Keep the tool and its runtime DLLs separate from the game's loader.
++param(
++    [Parameter(Mandatory)] [string]$Bin,
++    [Parameter(Mandatory)] [string]$Destination
++)
++$ErrorActionPreference = 'Stop'
++$dir = Join-Path $Destination 'deps\spirv-tools'
++New-Item -ItemType Directory -Force -Path $dir | Out-Null
++Copy-Item -LiteralPath (Join-Path $Bin 'spirv-opt.exe') -Destination $dir -Force
++foreach ($name in 'libSPIRV-Tools.dll','libSPIRV-Tools-opt.dll','libstdc++-6.dll','libgcc_s_seh-1.dll','libwinpthread-1.dll') {
++    $path = Join-Path $Bin $name
++    if (Test-Path -LiteralPath $path) {
++        Copy-Item -LiteralPath $path -Destination $dir -Force
++    }
++}
++$licenses = Join-Path (Split-Path $Bin) 'share\licenses'
++foreach ($package in 'spirv-tools','libstdc++','libgcc','libwinpthread') {
++    $from = Join-Path $licenses $package
++    if (Test-Path -LiteralPath $from) {
++        $to = Join-Path $dir "licenses\$package"
++        New-Item -ItemType Directory -Force -Path $to | Out-Null
++        Get-ChildItem -LiteralPath $from -File | Copy-Item -Destination $to -Force
++    }
++}
