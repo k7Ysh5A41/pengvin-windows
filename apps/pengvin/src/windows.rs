@@ -1,6 +1,6 @@
 //! Explorer entry point and a smoke test for the Windows host.
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
@@ -17,10 +17,64 @@ pub fn child(handoff_fd: u64, channel_fd: u64) -> Result<()> {
     let message = channel::handoff::<String>(handoff_fd).map_err(anyhow::Error::msg)?;
     ensure!(message == MESSAGE, "handoff contents did not match");
     // Use the disposable child: its synthetic title must not affect the Vulkan checks.
+    // Keep the check bounded even if a regression locks the wait queue.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let _ = tx.send(check_startup_waits()); });
+    rx.recv_timeout(std::time::Duration::from_secs(10)).context("Windows thread startup timeout")??;
     pengvin_loader::check_windows_tls().context("Windows title TLS")?;
     // SAFETY: Spec transfers ownership of the child's inherited pipe handle.
     let mut writer = unsafe { File::from_raw_handle(channel_fd as usize as *mut _) };
     writer.write_all(ACK)?;
+    Ok(())
+}
+
+fn check_startup_waits() -> Result<()> {
+    use pengvin_linux::wait::{self, Ended, Event, Semaphore};
+    use pengvin_win32::{sync, thread};
+    use std::ptr;
+    use std::time::Duration;
+
+    static RELEASE: Event = Event::new(false, false);
+    unsafe extern "win64" fn worker(_: *mut std::ffi::c_void) -> u32 {
+        if RELEASE.wait(Some(Duration::from_secs(5))) { 42 } else { 1 }
+    }
+    let mut tid = 0;
+    // SAFETY: no pointers to caller data escape, and the worker ignores its argument.
+    let handle = unsafe {
+        thread::CreateThread(ptr::null(), 0, Some(worker), ptr::null_mut(),
+            thread::CREATE_SUSPENDED, &mut tid)
+    };
+    ensure!(!handle.is_null(), "CREATE_SUSPENDED failed");
+    ensure!(thread::SuspendThread(handle) == 1, "nested suspend lost the initial count");
+    ensure!(thread::ResumeThread(handle) == 2, "first resume returned the wrong count");
+    ensure!(thread::startup_counts() == (0, 1) && sync::WaitForSingleObject(handle, 20) == sync::WAIT_TIMEOUT,
+        "worker did not stay suspended");
+    ensure!(thread::ResumeThread(handle) == 1, "final resume did not open the startup gate");
+    let prefix = format!("tid {tid} ");
+    let start = std::time::Instant::now();
+    while !wait::standing(Duration::ZERO).iter().any(|w| w.starts_with(&prefix) && w.contains("auto-reset event")) {
+        ensure!(start.elapsed() < Duration::from_secs(3), "worker did not reach its event");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    RELEASE.set();
+    ensure!(sync::WaitForSingleObject(handle, 3000) == sync::WAIT_OBJECT_0, "worker never finished");
+    ensure!(!wait::standing(Duration::ZERO).iter().any(|w| w.starts_with(&prefix)), "stale wait");
+    let mut code = 0;
+    // SAFETY: writable local and a live handle to the completed thread.
+    let ok = unsafe { thread::GetExitCodeThread(handle, &mut code) };
+    sync::CloseHandle(handle);
+    ensure!(ok != 0 && code == 42 && thread::startup_counts() == (1, 0), "worker exit status");
+
+    // The first objects are consumable. When the last one isn't ready,
+    // returning the earlier signals must not deadlock or lose either.
+    let event = Event::new(false, true);
+    let units = Semaphore::new(1, 1);
+    let last = Event::new(true, false);
+    let all = || wait::wait(&[&event, &units, &last], true, None, Some(Duration::from_millis(20)));
+    ensure!(all() == Ended::TimedOut && event.is_set() && units.count() == 1, "partial wait-all");
+    last.set();
+    ensure!(all() == Ended::All { abandoned: false } && !event.is_set() && units.count() == 0,
+        "wait-all did not take both signals");
     Ok(())
 }
 
@@ -45,6 +99,7 @@ fn round_trip() -> Result<()> {
     let mut received = [0; ACK.len()];
     reader.read_exact(&mut received)?;
     ensure!(received == ACK, "return pipe contents did not match");
+    eprintln!("Windows CREATE_SUSPENDED / nested resume / wait-all OK");
     eprintln!("Windows host / title TLS slot zero / two threads OK");
     Ok(())
 }
@@ -343,6 +398,42 @@ fn game_folder(exe: &Path, arg: Option<PathBuf>) -> Result<PathBuf> {
     Err(anyhow!("未找到 {GAME_EXE}。请把它拖到 pengvin.exe 上。"))
 }
 
+/// One diagnostic if game startup has not reached the first frame.
+/// Do not suspend any threads or treat slow loading as a failure.
+pub fn watch_startup() {
+    use std::time::Duration;
+    let main = pengvin_linux::thread::tid();
+    let _ = std::thread::Builder::new().name("startup check".into()).spawn(move || {
+        std::thread::sleep(Duration::from_secs(15));
+        let (resumed, parked) = pengvin_win32::thread::startup_counts();
+        let frames = pengvin_gpu::frames_begun();
+        if frames != 0 {
+            eprintln!("Windows startup: frames={frames} resumed={resumed} parked={parked}");
+            return;
+        }
+        eprintln!("游戏尚未开始第一帧，正在记录线程等待状态。程序会继续运行。");
+        let waits = pengvin_linux::wait::standing(Duration::from_secs(1));
+        eprintln!("Windows startup: 15 s, frame=0 main_tid={main} resumed={resumed} parked={parked} waits={}", waits.len());
+        let prefix = format!("tid {main} ");
+        for (i, line) in waits.iter().enumerate() {
+            if i < 16 || line.starts_with(&prefix) {
+                eprintln!("Windows wait: {line}");
+            }
+        }
+    });
+}
+
+// Filter only the Explorer console mirror. The complete launch log stays
+// on disk, including periodic statistics and controller pairing retries.
+fn show_on_console(line: &[u8]) -> bool {
+    let prefix = pengvin_core::logging::without_codes(&line[..line.len().min(384)]);
+    let text = String::from_utf8_lossy(&prefix);
+    let Some((_, info)) = text.split_once("INFO ") else { return true };
+    !info.starts_with("keyboard_events: stand-in pad not paired")
+        && !info.starts_with("pengvin_gpu::d3d12x::textures::liveness: texture liveness:")
+        && !info.starts_with("pengvin_gpu::d3d12x::slot_map: texture residency:")
+}
+
 fn launch(game: Option<PathBuf>) -> Result<ExitStatus> {
     let exe = std::env::current_exe()?;
     let dir = game_folder(&exe, game)?;
@@ -360,17 +451,24 @@ fn launch(game: Option<PathBuf>) -> Result<ExitStatus> {
         .spawn().context("创建游戏管理进程")?;
     // The file stays useful even if the child crashes. Read bounded chunks to
     // avoid buffering the entire session and keep showing progress in Explorer.
-    let mut reader = File::open(&log)?;
+    let mut reader = io::BufReader::new(File::open(&log)?);
     let mut console = io::stdout().lock();
-    let mut buf = [0; 8192];
+    const LIMIT: usize = 64 << 10;
+    let mut line = Vec::with_capacity(8192);
     let status = loop {
         let done = process.try_wait()?;
         loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
+            let n = reader.by_ref().take((LIMIT - line.len()) as u64).read_until(b'\n', &mut line)?;
+            if n == 0 && (done.is_none() || line.is_empty()) {
                 break;
             }
-            let _ = console.write_all(&buf[..n]);
+            if !line.ends_with(b"\n") && line.len() < LIMIT && done.is_none() {
+                break;
+            }
+            if show_on_console(&line) {
+                let _ = console.write_all(&line);
+            }
+            line.clear();
         }
         let _ = console.flush();
         if let Some(status) = done {

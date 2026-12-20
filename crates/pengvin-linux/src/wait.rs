@@ -32,28 +32,6 @@ pub enum Kind {
     Mutex,
 }
 
-impl Kind {
-    fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::AutoEvent,
-            2 => Self::ManualEvent,
-            3 => Self::Semaphore,
-            4 => Self::Mutex,
-            _ => Self::Other,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Other => "object",
-            Self::AutoEvent => "auto-reset event",
-            Self::ManualEvent => "manual-reset event",
-            Self::Semaphore => "semaphore",
-            Self::Mutex => "mutex",
-        }
-    }
-}
-
 pub trait Waitable: Sync {
     fn word(&self) -> &AtomicU32;
     fn kind(&self) -> Kind {

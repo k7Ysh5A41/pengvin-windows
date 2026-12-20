@@ -1089,6 +1089,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
                 #[cfg(windows)]
                 {
                     pengvin_linux::crash::snapshot_modules();
+                    crate::windows::watch_startup();
                     eprintln!("Windows title thread tid={} static TLS index={:?}",
                         pengvin_linux::thread::tid(), pengvin_loader::title_tls_index());
                 }

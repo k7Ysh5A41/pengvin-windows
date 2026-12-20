@@ -7,6 +7,28 @@ use std::time::Duration;
 use super::{Kind, MAX_OBJECTS, Waitable, thread_id};
 use crate::clock;
 
+impl Kind {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::AutoEvent,
+            2 => Self::ManualEvent,
+            3 => Self::Semaphore,
+            4 => Self::Mutex,
+            _ => Self::Other,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Other => "object",
+            Self::AutoEvent => "auto-reset event",
+            Self::ManualEvent => "manual-reset event",
+            Self::Semaphore => "semaphore",
+            Self::Mutex => "mutex",
+        }
+    }
+}
+
 const SLOTS: usize = 512;
 
 /// One thread's wait. `seq` is odd while the waiter writes it, so a dump never reads half of it.
@@ -17,7 +39,7 @@ struct Slot {
     since: AtomicU64,
     all: AtomicBool,
     alertable: AtomicBool,
-    /// Set by the waiter: a sleep of [`LOOK`] ended with no wake while an object (all of them,
+    /// Set by the Unix waiter: a sleep of `LOOK` ended with no wake while an object (all of them,
     /// for a wait on all) or the alert was ready. Nothing ends such a sleep: a lost wake.
     ready_asleep: AtomicBool,
     count: AtomicU32,
@@ -53,12 +75,13 @@ static LOST_TID: AtomicU32 = AtomicU32::new(0);
 /// takes what it was waiting for. A lost wake whose word changed thus ends within `LOOK` instead
 /// of never; one whose word came back to the value read sleeps on. Each one is counted
 /// ([`lost`]), and a strict run stops at the first.
-#[cfg(not(test))]
+#[cfg(all(unix, not(test)))]
 pub(super) const LOOK: Duration = Duration::from_secs(5);
 /// How long what a look found ready must stay so, its word unchanged, before it counts as a lost
 /// wake: a sleeper woken for it takes it within that, and nothing is counted then.
+#[cfg(unix)]
 pub(super) const GRACE: Duration = Duration::from_millis(50);
-#[cfg(test)]
+#[cfg(all(unix, test))]
 pub(super) const LOOK: Duration = Duration::from_millis(100);
 
 struct Claim(Cell<Option<usize>>);
@@ -109,6 +132,7 @@ fn slot() -> Option<&'static Slot> {
 
 pub(super) struct Asleep(Option<&'static Slot>);
 
+#[cfg(unix)]
 impl Asleep {
     pub(super) fn ready_while_asleep(&self) {
         if self
@@ -228,6 +252,11 @@ pub fn standing(longer_than: Duration) -> Vec<String> {
     }
     found.sort_by_key(|f| std::cmp::Reverse(f.0));
     let mut lines: Vec<String> = found.into_iter().map(|(_, line)| line).collect();
+    #[cfg(windows)]
+    if let n @ 1.. = UNSHOWN.load(Ordering::Relaxed) {
+        lines.push(format!("{n} waits not in the table (no slot)"));
+    }
+    #[cfg(unix)]
     lines.push(format!(
         "{} waits not in the table (no slot); {} sleeps of {} s ended with no wake while what they waited for was ready",
         UNSHOWN.load(Ordering::Relaxed),

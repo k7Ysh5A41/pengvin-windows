@@ -392,6 +392,17 @@ impl SuspendSlot {
 static SUSPEND_SLOTS: [SuspendSlot; MAX_SUSPEND_SLOTS] =
     [const { SuspendSlot::new() }; MAX_SUSPEND_SLOTS];
 static SUSPEND_HIGH_WATER: AtomicUsize = AtomicUsize::new(0);
+#[cfg(windows)]
+static STARTS_RESUMED: AtomicU32 = AtomicU32::new(0);
+
+/// Starts released since launch and threads still parked at CREATE_SUSPENDED.
+#[cfg(windows)]
+pub fn startup_counts() -> (u32, usize) {
+    let high = SUSPEND_HIGH_WATER.load(Ordering::Acquire);
+    let parked = SUSPEND_SLOTS[..high].iter().filter(|s| s.count.load(Ordering::Acquire) != 0).count();
+    (STARTS_RESUMED.load(Ordering::Relaxed), parked)
+}
+
 #[cfg(unix)]
 static SUSPEND_SIG_ONCE: Once = Once::new();
 #[cfg(unix)]
@@ -1062,6 +1073,22 @@ pub extern "win64" fn SuspendThread(hThread: HANDLE) -> u32 {
     let target_tid = obj.tid.load(Ordering::Acquire);
     #[cfg(windows)]
     {
+        // CREATE_SUSPENDED parks a normal Rust thread on the startup
+        // counter. Until its last resume, nested suspends must use that
+        // same counter. Zero is a one-way handoff to native suspension.
+        const MAXIMUM_SUSPEND_COUNT: u32 = 127;
+        let count = &SUSPEND_SLOTS[obj.suspend_slot].count;
+        match count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (1..MAXIMUM_SUSPEND_COUNT).contains(&n).then_some(n + 1)
+        }) {
+            Ok(previous) => return previous,
+            Err(0) => {}
+            Err(_) => {
+                const ERROR_SIGNAL_REFUSED: u32 = 156;
+                set_last_error(ERROR_SIGNAL_REFUSED);
+                return u32::MAX;
+            }
+        }
         const THREAD_SUSPEND_RESUME: u32 = 0x0002;
         if target_tid == GetCurrentThreadId() {
             // SAFETY: suspending the calling thread via native kernel32.
@@ -1132,6 +1159,16 @@ pub extern "win64" fn ResumeThread(hThread: HANDLE) -> u32 {
     }
     #[cfg(windows)]
     {
+        // kernel32 cannot release the wait in create_thread_with. Pair the
+        // last decrement with its acquire load and wake the parked child.
+        let count = &SUSPEND_SLOTS[obj.suspend_slot].count;
+        if let Ok(previous) = count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
+            if previous == 1 {
+                futex::wake(count, 1);
+                STARTS_RESUMED.fetch_add(1, Ordering::Relaxed);
+            }
+            return previous;
+        }
         const THREAD_SUSPEND_RESUME: u32 = 0x0002;
         let target_tid = obj.tid.load(Ordering::Acquire);
         let h = unsafe { pengvin_linux::winapi::OpenThread(THREAD_SUSPEND_RESUME, 0, target_tid) };

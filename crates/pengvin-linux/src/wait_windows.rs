@@ -1,24 +1,18 @@
 //! Windows waitable object implementation (`Event`, `Semaphore`, `Mutex`, `wait`, `wait_any`).
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex as StdMutex};
 use std::time::Duration;
 
 use crate::clock::{self, Deadline};
 
-static LOST: AtomicU64 = AtomicU64::new(0);
-static STANDING: AtomicU64 = AtomicU64::new(0);
+#[path = "wait/standing.rs"]
+mod standing;
+pub use standing::{lost, standing};
+
 static WAITER_LOCK: StdMutex<u64> = StdMutex::new(0);
 static WAITER_CV: Condvar = Condvar::new();
-
-pub fn lost() -> (u64, u32) {
-    (LOST.load(Ordering::Relaxed), 0)
-}
-
-pub fn standing(_over: std::time::Duration) -> Vec<String> {
-    Vec::new()
-}
 
 fn notify_waiters() {
     if let Ok(mut g) = WAITER_LOCK.lock() {
@@ -355,7 +349,9 @@ fn try_take(objects: &[&dyn Waitable], all: bool, alert: Option<&dyn Waitable>) 
                 Taken::No => {}
             }
         }
-    } else {
+    } else if objects.iter().all(|o| o.ready()) {
+        // Avoid taking and returning the same signal on every retry.
+        // A racing waiter can still win, so keep the rollback below.
         let mut taken = [Taken::No; MAX_OBJECTS];
         let mut abandoned = false;
         let mut ok = true;
@@ -394,7 +390,7 @@ pub fn wait(
 
 pub fn wait_named(
     objects: &[&dyn Waitable],
-    _names: &[u64],
+    names: &[u64],
     all: bool,
     alert: Option<&dyn Waitable>,
     timeout: Option<Duration>,
@@ -406,7 +402,9 @@ pub fn wait_named(
     if timeout == Some(Duration::ZERO) {
         return Ended::TimedOut;
     }
-    let deadline = timeout.map(|d| clock::monotonic().saturating_add(d));
+    let now = clock::monotonic();
+    let deadline = timeout.map(|d| now.saturating_add(d));
+    let _asleep = standing::enter(objects, names, all, alert.is_some(), now);
     // Fast single-object wait via WaitOnAddress.
     if objects.len() == 1 && alert.is_none() {
         let obj = objects[0];
@@ -431,12 +429,14 @@ pub fn wait_named(
         }
     }
 
-    STANDING.fetch_add(1, Ordering::Relaxed);
-    let result = loop {
-        let guard = WAITER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let epoch = *guard;
+    loop {
+        // Never hold WAITER_LOCK while taking objects. A failed wait-all
+        // rolls back earlier takes, and notify_waiters locks it again.
+        // Sample the epoch first so a signal between the check and the
+        // sleep makes wait_timeout_while skip sleeping.
+        let epoch = *WAITER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ended) = try_take(objects, all, alert) {
-            break ended;
+            return ended;
         }
         let step = match deadline {
             None => Duration::from_millis(2),
@@ -448,19 +448,12 @@ pub fn wait_named(
                 (dl - now).min(Duration::from_millis(2))
             }
         };
+        let guard = WAITER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (guard, _) = WAITER_CV
             .wait_timeout_while(guard, step, |g| *g == epoch)
             .unwrap_or_else(|e| e.into_inner());
         drop(guard);
-        if let Some(ended) = try_take(objects, all, alert) {
-            break ended;
-        }
-        if deadline.is_some_and(|d| clock::monotonic() >= d) {
-            break Ended::TimedOut;
-        }
-    };
-    STANDING.fetch_sub(1, Ordering::Relaxed);
-    result
+    }
 }
 
 pub fn wait_any(objects: &[&dyn Waitable], timeout: Option<Duration>) -> Option<usize> {
