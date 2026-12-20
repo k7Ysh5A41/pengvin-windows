@@ -79,12 +79,10 @@ pub(super) fn adjust(imports: usize) {
     if limit <= 2 || failure().is_some() {
         return;
     }
-    let cap = amd::ceiling(limit, headroom());
-    let current = SLOTS.limit();
-    let next = amd::next_limit(current, cap, imports, QUEUED.load(Ordering::Relaxed));
-    if next != current {
-        SLOTS.set_limit(next);
-    }
+    SLOTS.update_limit(|current| {
+        let cap = amd::ceiling(limit, headroom());
+        amd::next_limit(current, cap, imports, QUEUED.load(Ordering::Relaxed))
+    });
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -352,9 +350,13 @@ impl Drop for Pipe {
     }
 }
 
-fn run_limited<T>(alone: bool, run: impl FnOnce(&mut Option<Pipe>) -> T) -> T {
+fn run_limited<T>(
+    words: usize,
+    available: impl Fn() -> Option<u64>,
+    run: impl FnOnce(&mut Option<Pipe>) -> T,
+) -> T {
     let waiting = super::active(&QUEUED);
-    let permit = SLOTS.acquire(alone);
+    let permit = SLOTS.acquire(words, large_limit(), available);
     let mut pipe = PIPES[permit.slot].lock().unwrap_or_else(|e| e.into_inner());
     drop(waiting);
     run(&mut pipe)
@@ -407,16 +409,7 @@ pub(in crate::d3d12x) fn compile(
         return Ok(None);
     };
     let identity = vk.object_store.identity;
-    let limit = large_limit();
-    let parallel = limit > 1;
-    let available = if parallel { headroom() } else { None };
-    if limit > 2 {
-        let cap = amd::ceiling(limit, available);
-        if cap < SLOTS.limit() {
-            SLOTS.set_limit(cap);
-        }
-    }
-    run_limited(amd::exclusive(words.len(), parallel, available), |pipe| {
+    run_limited(words.len(), headroom, |pipe| {
         if let Some(why) = failure() {
             return Err(why.to_owned());
         }
@@ -575,10 +568,37 @@ pub(super) fn check() -> io::Result<()> {
     let free = Some(52 << 30);
     let (max_large, initial) = mode.widths(16, free);
     let parallel = max_large > 1;
-    if amd::exclusive(878_153, parallel, free) == parallel {
-        return Err(io::Error::other("unexpected large stage mode"));
-    }
     LARGE_LIMIT.store(max_large, Ordering::Release);
+    SLOTS.set_limit(initial);
+    run_limited(
+        878_153,
+        || free,
+        |_| {
+            if SLOTS.full() == parallel {
+                return Err(io::Error::other("unexpected large stage mode"));
+            }
+            Ok(())
+        },
+    )?;
+    run_limited(
+        878_153,
+        || None,
+        |_| {
+            if !SLOTS.full() {
+                return Err(io::Error::other("large shader was not exclusive"));
+            }
+            if mode == Mode::Auto {
+                if SLOTS.limit() != 1 {
+                    return Err(io::Error::other("missing memory cutback"));
+                }
+                SLOTS.update_limit(|n| amd::next_limit(n, amd::ceiling(max_large, free), 1, 15));
+                if SLOTS.full() {
+                    return Err(io::Error::other("shader stayed exclusive after recovery"));
+                }
+            }
+            Ok(())
+        },
+    )?;
     SLOTS.set_limit(initial);
     if mode == Mode::Auto {
         for wanted in [6, 8] {
@@ -598,19 +618,14 @@ pub(super) fn check() -> io::Result<()> {
         "Windows shader test: large_mode={} initial={initial} tested={width}",
         mode.name()
     );
-    run_limited(amd::exclusive(878_153, parallel, None), |_| {
-        if !SLOTS.full() {
-            return Err(io::Error::other("large shader was not exclusive"));
-        }
-        Ok(())
-    })?;
     std::thread::scope(|scope| {
         let (tx, rx) = std::sync::mpsc::channel();
         for _ in 0..width {
             let tx = tx.clone();
             scope.spawn(move || {
                 run_limited(
-                    amd::exclusive(if parallel { 878_153 } else { 1 }, parallel, Some(52 << 30)),
+                    if parallel { 878_153 } else { 1 },
+                    || free,
                     |pipe| {
                         let words = [0x07230203, 0xff0a];
                         let desc = ShaderObjectDesc {

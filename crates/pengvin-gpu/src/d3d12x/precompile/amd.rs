@@ -25,9 +25,16 @@ pub(super) fn next_limit(current: usize, cap: usize, imports: usize, queued: usi
     (current + if grow { 2 } else { 0 }).min(cap)
 }
 
-pub(super) fn exclusive(words: usize, paired: bool, available: Option<u64>) -> bool {
+// Temporary memory pressure in auto mode belongs to the shared limit. An
+// exclusive waiter blocks every other request until its own compile ends.
+fn exclusive(words: usize, large_limit: usize, headroom: impl Fn() -> Option<u64>) -> bool {
     words >= EXTRA_LARGE
-        || (words >= LARGE && !(paired && available.is_some_and(|n| n >= HEADROOM)))
+        || (words >= LARGE
+            && match large_limit {
+                0 | 1 => true,
+                2 => headroom().is_none_or(|n| n < HEADROOM),
+                _ => false,
+            })
 }
 
 struct State {
@@ -82,10 +89,22 @@ pub(super) struct Permit<'a> {
 }
 
 impl Slots {
-    pub fn acquire(&self, alone: bool) -> Permit<'_> {
+    pub fn acquire(
+        &self,
+        words: usize,
+        large_limit: usize,
+        headroom: impl Fn() -> Option<u64>,
+    ) -> Permit<'_> {
+        let alone = exclusive(words, large_limit, &headroom);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.waiting_exclusive += usize::from(alone);
         loop {
+            // A queued request can outlive several memory swings. Recheck
+            // on wake under the same lock as the reservation. Only the
+            // progress meter can increase the shared limit again.
+            if large_limit > 2 && !state.full() {
+                state.limit = state.limit.min(ceiling(large_limit, headroom()));
+            }
             if let Some(slot) = state.reserve(alone) {
                 state.waiting_exclusive -= usize::from(alone);
                 return Permit {
@@ -107,9 +126,13 @@ impl Slots {
     }
 
     pub fn set_limit(&self, limit: usize) {
+        self.update_limit(|_| limit);
+    }
+
+    pub fn update_limit(&self, update: impl FnOnce(usize) -> usize) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let old = state.limit;
-        state.limit = limit.clamp(1, MAX);
+        state.limit = update(old).clamp(1, MAX);
         if state.limit > old {
             self.ready.notify_all();
         }
@@ -149,6 +172,64 @@ mod tests {
     }
 
     #[test]
+    fn a_memory_cutback_does_not_make_a_long_stage_permanently_exclusive() {
+        let slots = Slots::default();
+        slots.set_limit(MAX);
+        let heavy = slots.acquire(869_228, MAX, || Some(7_430 << 20));
+        assert_eq!(slots.limit(), 1);
+        assert!(slots.full());
+
+        let free = Some(45_334 << 20);
+        slots.update_limit(|n| next_limit(n, ceiling(MAX, free), 1, 15));
+        assert_eq!(slots.limit(), 3);
+        assert!(!slots.full());
+        let another = slots.acquire(844_048, MAX, || free);
+        assert_ne!(heavy.slot, another.slot);
+        drop((heavy, another));
+    }
+
+    #[test]
+    fn queued_stage_rechecks_pressure_on_wake_and_can_join_after_recovery() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        use std::time::Duration;
+
+        let slots = Slots::default();
+        let free = Some(44 << 30);
+        let first = slots.acquire(887_779, MAX, || free);
+        let recovered = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        let timeout = Duration::from_secs(3);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _second = slots.acquire(892_640, MAX, || {
+                    if recovered.load(Ordering::Acquire) {
+                        free
+                    } else {
+                        tx.send(false).unwrap();
+                        None
+                    }
+                });
+                tx.send(true).unwrap();
+            });
+            // The waiting task must clamp the cap both on arrival and
+            // again if memory falls before it can use a newly opened slot.
+            for retry in 0..2 {
+                assert!(!rx.recv_timeout(timeout).unwrap());
+                assert_eq!(slots.limit(), 1);
+                if retry == 1 {
+                    recovered.store(true, Ordering::Release);
+                }
+                slots.set_limit(3);
+            }
+            assert!(rx.recv_timeout(timeout).unwrap());
+            drop(first);
+        });
+    }
+
+    #[test]
     fn a_smaller_window_accounts_for_older_requests_in_high_slots() {
         let mut state = State {
             limit: 8,
@@ -173,13 +254,13 @@ mod tests {
         assert_eq!(slots.limit(), MAX);
         let mut active = Vec::new();
         for n in 0..MAX {
-            let permit = slots.acquire(false);
+            let permit = slots.acquire(1, 1, || None);
             assert_eq!(permit.slot, n);
             active.push(permit);
         }
         assert!(slots.full());
         drop(active);
-        let alone = slots.acquire(true);
+        let alone = slots.acquire(EXTRA_LARGE, MAX, || Some(52 << 30));
         assert!(slots.full());
         slots.set_limit(4);
         assert!(slots.full());
@@ -190,29 +271,31 @@ mod tests {
     #[test]
     fn parallel_mode_allows_the_observed_stages_but_keeps_a_memory_guard() {
         for words in [LARGE, 252_151, 813_614, 878_153] {
-            assert!(exclusive(words, false, Some(52 << 30)));
-            assert!(!exclusive(words, true, Some(52 << 30)));
-            assert!(exclusive(words, true, Some(HEADROOM - 1)));
-            assert!(exclusive(words, true, None));
+            assert!(exclusive(words, 1, || Some(52 << 30)));
+            assert!(!exclusive(words, 2, || Some(52 << 30)));
+            assert!(exclusive(words, 2, || Some(HEADROOM - 1)));
+            assert!(exclusive(words, 2, || None));
+            assert!(!exclusive(words, MAX, || None));
         }
-        assert!(exclusive(EXTRA_LARGE, true, Some(52 << 30)));
-        assert!(!exclusive(LARGE - 1, false, None));
+        assert!(exclusive(EXTRA_LARGE, 2, || Some(52 << 30)));
+        assert!(exclusive(EXTRA_LARGE, MAX, || Some(52 << 30)));
+        assert!(!exclusive(LARGE - 1, 1, || None));
     }
 
     #[test]
     fn a_long_stage_does_not_block_reuse_of_the_first_free_pipe() {
         let slots = Slots::default();
-        let first = slots.acquire(false);
-        let second = slots.acquire(false);
+        let first = slots.acquire(1, 1, || None);
+        let second = slots.acquire(1, 1, || None);
         assert!(slots.full());
         let released = first.slot;
         drop(first);
         assert!(!slots.full());
-        let next = slots.acquire(false);
+        let next = slots.acquire(1, 1, || None);
         assert_eq!(next.slot, released);
         assert_ne!(next.slot, second.slot);
         drop((next, second));
-        let alone = slots.acquire(true);
+        let alone = slots.acquire(EXTRA_LARGE, MAX, || Some(52 << 30));
         assert!(slots.full());
         drop(alone);
         assert!(!slots.full());
