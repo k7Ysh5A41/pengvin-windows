@@ -2731,8 +2731,62 @@ impl VkBackend {
         StageSubgroups { required_size, flags: shader_object_flags(stage_flags) }
     }
 
+    fn shader_device(&self) -> ShaderDevice<'_> {
+        ShaderDevice {
+            device: self.device,
+            objects: &self.fns.shader_objects,
+            set_layouts: self.descriptors.set_layouts(),
+        }
+    }
+
+    pub(super) fn compile_stage<T>(&self, words: &[u32], create: impl FnOnce() -> T) -> T {
+        let is_heavy = crate::d3d12x::compiler::in_heavy_job()
+            || crate::d3d12x::compiler::classify_spirv(words) == crate::d3d12x::compiler::JobWeight::Heavy;
+        let _heavy = if is_heavy {
+            waited(|| crate::d3d12x::compiler::acquire_heavy_permit(words.len()))
+        } else {
+            None
+        };
+        let _permit = waited(|| acquire_compile_permit(self.ctx.host().compile));
+        given_to_the_compiler("stage object");
+        #[cfg(windows)]
+        let _active = super::precompile::windows::active(&super::precompile::windows::DRIVER);
+        in_driver(create)
+    }
+
     pub(crate) fn create_shader_object(&self, desc: &ShaderObjectDesc) -> Result<VkShaderEXT, ShaderError> {
-        let objects = &self.fns.shader_objects;
+        let create = || self.shader_device().create(desc);
+        match desc.code {
+            ShaderCode::Spirv(words) => self.compile_stage(words, create),
+            ShaderCode::Binary(_) => {
+                let _in_driver = pengvin_probe::span!("driver: a shader is made from a binary");
+                #[cfg(windows)]
+                let _active = super::precompile::windows::active(&super::precompile::windows::BINARY);
+                create()
+            }
+        }
+    }
+
+    pub(crate) fn destroy_shader_object(&self, shader: VkShaderEXT) {
+        self.shader_device().destroy(shader);
+    }
+
+    pub(crate) fn shader_object_binary(&self, shader: VkShaderEXT) -> Result<Vec<u8>, String> {
+        self.shader_device().binary(shader)
+    }
+}
+
+// Only these handles are needed to compile a stage. A driver helper never
+// opens the object store, sampler journal or descriptor pool.
+struct ShaderDevice<'a> {
+    device: VkDevice,
+    objects: &'a ShaderObjectFns,
+    set_layouts: &'a [crate::vk::ffi::VkDescriptorSetLayout],
+}
+
+impl ShaderDevice<'_> {
+    fn create(&self, desc: &ShaderObjectDesc) -> Result<VkShaderEXT, ShaderError> {
+        let objects = self.objects;
         let rss_info = desc.required_subgroup_size.map(|required_subgroup_size| {
             VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
@@ -2740,7 +2794,7 @@ impl VkBackend {
                 required_subgroup_size,
             }
         });
-        let set_layouts = self.descriptors.set_layouts();
+        let set_layouts = self.set_layouts;
         let push_range = crate::vk::ffi::VkPushConstantRange {
             stageFlags: VK_SHADER_STAGE_ALL,
             offset: 0,
@@ -2780,46 +2834,23 @@ impl VkBackend {
             pSpecializationInfo: std::ptr::null(),
         };
         let mut shader: VkShaderEXT = VK_NULL_HANDLE;
-        let out = &raw mut shader;
-        let create = || unsafe { (objects.create_shaders)(self.device, 1, &info, std::ptr::null(), out) };
-        let res = match desc.code {
-            ShaderCode::Spirv(words) => {
-                let is_heavy = crate::d3d12x::compiler::in_heavy_job()
-                    || crate::d3d12x::compiler::classify_spirv(words) == crate::d3d12x::compiler::JobWeight::Heavy;
-                let _heavy = if is_heavy {
-                    waited(|| crate::d3d12x::compiler::acquire_heavy_permit(words.len()))
-                } else {
-                    None
-                };
-                let _permit = waited(|| acquire_compile_permit(self.ctx.host().compile));
-                given_to_the_compiler("stage object");
-                #[cfg(windows)]
-                let _active = super::precompile::windows::active(&super::precompile::windows::DRIVER);
-                in_driver(create)
-            }
-            ShaderCode::Binary(_) => {
-                let _in_driver = pengvin_probe::span!("driver: a shader is made from a binary");
-                #[cfg(windows)]
-                let _active = super::precompile::windows::active(&super::precompile::windows::BINARY);
-                create()
-            }
-        };
+        let res = unsafe { (objects.create_shaders)(self.device, 1, &info, std::ptr::null(), &mut shader) };
         if res == VK_SUCCESS && shader != VK_NULL_HANDLE {
             Ok(shader)
         } else {
-            self.destroy_shader_object(shader);
+            self.destroy(shader);
             Err(ShaderError::Driver(res))
         }
     }
 
-    pub(crate) fn destroy_shader_object(&self, shader: VkShaderEXT) {
+    fn destroy(&self, shader: VkShaderEXT) {
         if shader != VK_NULL_HANDLE {
-            unsafe { (self.fns.shader_objects.destroy_shader)(self.device, shader, std::ptr::null()) };
+            unsafe { (self.objects.destroy_shader)(self.device, shader, std::ptr::null()) };
         }
     }
 
-    pub(crate) fn shader_object_binary(&self, shader: VkShaderEXT) -> Result<Vec<u8>, String> {
-        let objects = &self.fns.shader_objects;
+    fn binary(&self, shader: VkShaderEXT) -> Result<Vec<u8>, String> {
+        let objects = self.objects;
         let mut size = 0usize;
         let res = unsafe { (objects.get_shader_binary_data)(self.device, shader, &mut size, std::ptr::null_mut()) };
         if res != VK_SUCCESS || size == 0 {
@@ -2836,7 +2867,60 @@ impl VkBackend {
         }
         Ok(unsafe { std::slice::from_raw_parts(aligned.as_ptr().cast::<u8>(), size) }.to_vec())
     }
+}
 
+#[cfg(windows)]
+pub(super) struct IndexedCompiler {
+    ctx: &'static crate::vk::VkContext,
+    objects: ShaderObjectFns,
+    layout: crate::vk::ffi::VkDescriptorSetLayout,
+    pub identity: super::object_store::ObjectStoreIdentity,
+}
+
+#[cfg(windows)]
+impl IndexedCompiler {
+    pub fn new() -> Result<Self, String> {
+        use super::descriptors::indexed;
+        let ctx = crate::vk::VkContext::global().map_err(|e| e.to_string())?;
+        if ctx.host().descriptors() != crate::vk::host::Descriptors::Indexed {
+            return Err("expected indexed descriptors".to_string());
+        }
+        let fns = load_backend_fns(
+            ctx.device, ctx.inst.get_device_proc_addr, &ctx.device_name,
+            ctx.extensions.shader_module_identifier, ctx.extensions.conservative_rasterization,
+            !ctx.extensions.device_address_commands,
+        ).map_err(|e| e.to_string())?;
+        let mut props: crate::vk::ffi::VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
+        unsafe { (ctx.inst.get_physical_device_properties)(ctx.physical_device, &mut props) };
+        let identity = super::object_store::ObjectStoreIdentity::of(
+            (props.vendorID, props.deviceID), ctx.shader_binary_uuid, ctx.shader_binary_version,
+            &object_layout(&indexed::layout_description(u32::MAX)),
+        );
+        let layout = indexed::set_layout(ctx, u32::MAX).map_err(|e| e.to_string())?;
+        Ok(Self { ctx, objects: fns.shader_objects, layout, identity })
+    }
+
+    pub fn compile(&self, desc: &ShaderObjectDesc) -> Result<Vec<u8>, String> {
+        let device = ShaderDevice {
+            device: self.ctx.device,
+            objects: &self.objects,
+            set_layouts: std::slice::from_ref(&self.layout),
+        };
+        let shader = device.create(desc)?;
+        let result = device.binary(shader);
+        device.destroy(shader);
+        result
+    }
+}
+
+#[cfg(windows)]
+impl Drop for IndexedCompiler {
+    fn drop(&mut self) {
+        unsafe { (self.ctx.dev.destroy_descriptor_set_layout)(self.ctx.device, self.layout, std::ptr::null()) };
+    }
+}
+
+impl VkBackend {
     #[inline]
     pub(crate) fn cmd_bind_shaders(&self, cmd: VkCommandBuffer, stages: &[u32], shaders: &[VkShaderEXT]) {
         assert_eq!(stages.len(), shaders.len());

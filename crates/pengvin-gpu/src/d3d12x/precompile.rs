@@ -24,6 +24,8 @@ pub(super) mod smart;
 pub(super) mod windows;
 #[cfg(windows)]
 pub use windows::check_windows_workers;
+#[cfg(windows)]
+pub use windows::driver::{DRIVER_COMMAND, serve};
 
 const STATE: &str = "precompile.state";
 const POISONED: &str = "precompile-poisoned.txt";
@@ -4931,9 +4933,23 @@ pub fn run(
     #[cfg(windows)]
     meter.report("plan", 0, &mut note);
     let mut sampled = Instant::now();
+    #[cfg(windows)]
+    let helpers = if !first_uses_only && !smart && vk.keeps_objects()
+        && vk.ctx.vendor_id == 0x1002 && vk.ctx.host().descriptors() == crate::vk::host::Descriptors::Indexed
+    {
+        let limit = windows::driver::limit(pool_workers, memory);
+        note(&format!("Windows AMD shader helpers: up to {limit} independent processes for uncached stages"));
+        limit
+    } else {
+        0
+    };
     for index in 0..pool_workers {
         let shared = Arc::clone(&shared);
-        super::compiler::submit(move || run_worker(&shared, index));
+        super::compiler::submit(move || {
+            #[cfg(windows)]
+            let _helper = (index < helpers).then(windows::driver::enable);
+            run_worker(&shared, index);
+        });
     }
     let mut checkpointed = false;
     loop {

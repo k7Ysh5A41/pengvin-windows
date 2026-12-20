@@ -1535,7 +1535,7 @@ pub(crate) fn layout_description(most: u32) -> Vec<u8> {
     out
 }
 
-fn set_layout(ctx: &VkContext, most: u32) -> Result<VkDescriptorSetLayout, VkError> {
+pub(in crate::d3d12x) fn set_layout(ctx: &VkContext, most: u32) -> Result<VkDescriptorSetLayout, VkError> {
     let (bindings, flags): (Vec<_>, Vec<VkFlags>) = layout_bindings(most).into_iter().unzip();
     let flags_info = VkDescriptorSetLayoutBindingFlagsCreateInfo {
         sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,

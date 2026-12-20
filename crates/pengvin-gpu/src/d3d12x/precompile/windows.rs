@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use pengvin_linux::winapi;
 
-fn cpu_time() -> Option<Duration> {
+pub(in crate::d3d12x) mod driver;
+
+fn cpu_time(process: winapi::HANDLE) -> Option<Duration> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetProcessTimes(
@@ -17,11 +19,11 @@ fn cpu_time() -> Option<Duration> {
         ) -> i32;
     }
     let (mut created, mut exited, mut kernel, mut user) = (0, 0, 0, 0);
-    // SAFETY: the pseudo-handle is for this process and the four FILETIME
+    // SAFETY: the caller holds a live process handle and the four FILETIME
     // outputs each have two consecutive 32-bit words.
     let ok = unsafe {
         GetProcessTimes(
-            winapi::GetCurrentProcess(),
+            process,
             &mut created,
             &mut exited,
             &mut kernel,
@@ -36,7 +38,8 @@ fn cpu_time() -> Option<Duration> {
 pub fn check_windows_workers() -> Result<usize, String> {
     use super::compiler;
     use std::sync::mpsc;
-    cpu_time().ok_or("GetProcessTimes unavailable")?;
+    cpu_time(unsafe { winapi::GetCurrentProcess() }).ok_or("GetProcessTimes unavailable")?;
+    driver::check().map_err(|e| format!("shader helper pipe test: {e}"))?;
     compiler::full_width();
     let workers = compiler::workers();
     let (tx, rx) = mpsc::channel();
@@ -95,7 +98,7 @@ impl Meter {
     pub(super) fn new() -> Self {
         Self {
             at: Instant::now(),
-            cpu: cpu_time(),
+            cpu: cpu_time(unsafe { winapi::GetCurrentProcess() }).map(|cpu| cpu + driver::cpu_time()),
             done: 0,
         }
     }
@@ -115,13 +118,14 @@ impl Meter {
         };
         let held = super::super::objects::warm::checkpoint_plan();
         note(&format!(
-            "Windows shaders: phase={phase} pid={} CPU={cpu} jobs/s={:.1} translating={} driver={} binary={} waiting_for_stage={} held={held}",
+            "Windows shaders: phase={phase} pid={} CPU={cpu} jobs/s={:.1} translating={} driver={} binary={} waiting_for_stage={} held={held} {}",
             std::process::id(),
             done.saturating_sub(self.done) as f64 / seconds,
             TRANSLATING.load(Ordering::Relaxed),
             DRIVER.load(Ordering::Relaxed),
             BINARY.load(Ordering::Relaxed),
             WAITING.load(Ordering::Relaxed),
+            driver::stats(),
         ));
         *self = Self { done, ..next };
     }
