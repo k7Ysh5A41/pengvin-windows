@@ -571,7 +571,36 @@ pub(super) fn landing_hint(
         BenchmarkAvailability::Available => None,
         BenchmarkAvailability::Unavailable(reason) => Some(reason.as_str()),
     };
+    #[cfg(windows)]
+    return windows_landing_hint(output, reason);
+    #[cfg(not(windows))]
     benchmark_hint(output, "F6  Run benchmark", reason)
+}
+
+// The title's own prompt strip is not always visible under the Windows
+// splash. Show the regular action independently of benchmark availability.
+#[cfg(any(windows, test))]
+fn windows_landing_hint(output: (u32, u32), reason: Option<&str>) -> Canvas {
+    let atlas = super::font::atlas_for_rows(output.1);
+    let px = |v: u32| (v * atlas.scale_milli / 1000) as i32;
+    let width = output.0.min(px(if reason.is_some() { 720 } else { 244 }) as u32);
+    let height = output.1.min(px(if reason.is_some() { 94 } else { 70 }) as u32);
+    let mut canvas = Canvas::new(width as usize, height as usize, PAGE, atlas);
+    let action = px(120);
+    canvas.rect(0, px(9), px(3), px(24), ACCENT);
+    for (keys, label, y, colour) in [
+        ("Enter / Pad A", "Play", 26, TEXT),
+        ("F6", "Run benchmark", 54, if reason.is_some() { DISABLED } else { MUTED }),
+    ] {
+        canvas.text(px(14), px(y), Font::Value, keys, colour, Align::Left, 0);
+        let label = canvas.fit_text(Font::Value, label, width as i32 - action - px(12));
+        canvas.text(action, px(y), Font::Value, &label, colour, Align::Left, 0);
+    }
+    if let Some(reason) = reason {
+        let reason = canvas.fit_text(Font::Label, reason, width as i32 - px(28));
+        canvas.text(px(14), px(78), Font::Label, &reason, MUTED, Align::Left, 0);
+    }
+    canvas
 }
 
 pub(super) fn benchmark_hint(output: (u32, u32), heading: &str, reason: Option<&str>) -> Canvas {
@@ -754,6 +783,29 @@ mod tests {
 
     use super::*;
     use crate::hud::font::atlas_for_rows;
+
+    #[test]
+    fn windows_landing_keeps_play_visible_when_the_benchmark_is_unavailable() {
+        for output in [(1280, 720), (2032, 1113), (2560, 1440), (3840, 2160)] {
+            let ready = windows_landing_hint(output, None);
+            let disabled = windows_landing_hint(output, Some("Benchmark unavailable"));
+            let px = |v: usize| v * ready.atlas.scale_milli as usize / 1000;
+            assert!(px(14) + (ready.text_width(Font::Value, "Enter / Pad A", 0) as usize) < px(120));
+            assert!(px(132) + (ready.text_width(Font::Value, "Run benchmark", 0) as usize) <= ready.width);
+            for y in 0..px(35) {
+                let row = |c: &Canvas| y * c.width..y * c.width + ready.width;
+                assert_eq!(ready.pixels[row(&ready)], disabled.pixels[row(&disabled)]);
+            }
+            for (x, y) in [(14, 12), (120, 12), (14, 40), (120, 40)] {
+                assert!((px(y)..px(y + 20)).any(|r| {
+                    ready.pixels[r * ready.width + px(x)..r * ready.width + px(x + 100)]
+                        .iter().any(|p| p[0] > 100)
+                }));
+            }
+        }
+        let small = windows_landing_hint((160, 60), Some("Unavailable"));
+        assert_eq!((small.width, small.height), (160, 60));
+    }
 
     fn full_stats() -> Stats {
         Stats {

@@ -119,6 +119,8 @@ pub fn arm() {
         if let Some(started) = STARTED.get() {
             let took = started.elapsed();
             remember_load(LOADED_BYTES.load(Ordering::Relaxed));
+            #[cfg(windows)]
+            tracing::info!("Windows landing: focus the game window and press Enter or gamepad A to play");
             tracing::info!(
                 boot_ms = took.as_millis() as u64,
                 loaded_mb = LOADED_BYTES.load(Ordering::Relaxed) / 1_000_000,
@@ -374,6 +376,18 @@ pub(crate) fn probe(ui: Plane<'_>, waits: &[(VkSemaphore, u64)]) {
         }
         let key = key();
         let mut found = lay::prompts_box(rgba, sw, sh, top, key);
+        #[cfg(windows)]
+        if state == ARMED {
+            // Only summarize the first menu strip, never save an image.
+            static REPORTED: AtomicBool = AtomicBool::new(false);
+            if !REPORTED.swap(true, Ordering::Relaxed) {
+                let corners = lay::corner_colour(rgba, sw, sh);
+                let range = rgba.chunks_exact(4).fold((255u8, 0u8), |(lo, hi), p| {
+                    (lo.min(p[0]).min(p[1]).min(p[2]), hi.max(p[0]).max(p[1]).max(p[2]))
+                });
+                tracing::info!(?corners, ?range, ?found, sw, sh, "Windows landing: title prompt strip");
+            }
+        }
         let mut kept = PROMPTS.lock().unwrap_or_else(|p| p.into_inner());
         if let (Some(b), Some((size, old))) = (found, *kept)
             && size == [w, h]
