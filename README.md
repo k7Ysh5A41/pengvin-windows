@@ -13,6 +13,8 @@
 
 ## Windows 10 x64 启动测试
 
+[下载 Windows x64 测试包](https://raw.githubusercontent.com/k7Ysh5A41/pengvin-windows/refs/heads/downloads/PengVIn-Win10-x64.zip) · [查看下载分支](https://github.com/k7Ysh5A41/pengvin-windows/tree/downloads)
+
 本分支加入了原生 Windows 启动入口、系统 Vulkan 选卡和进程、内存、显示自检。使用方法见 [Windows 10 启动说明](WINDOWS-10.md)。测试版以启动为目标，尚未确认 RX 6950 XT 的游戏实机表现。
 
 ## Note — Windows / Intel / NVIDIA Native Port
