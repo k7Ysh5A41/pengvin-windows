@@ -3670,6 +3670,10 @@ pub(crate) fn present_planes(
             && let Some(ui) = ui
         {
             crate::splash::probe(ui, point.as_slice());
+            #[cfg(windows)]
+            if presented && splash.is_empty() && crate::splash::boot_requests().is_none() {
+                super::capture::windows_planes(&shown, n, point.as_slice());
+            }
         }
         if let Some((asks, turn, path, planes)) = shot {
             crate::shot::take(asks, turn, path, &planes, ready.as_ref().ok().map(Option::as_slice));

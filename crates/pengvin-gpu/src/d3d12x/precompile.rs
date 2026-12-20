@@ -57,6 +57,9 @@ impl Inputs {
             h.update(bytes);
         }
         h.update(JOB_KINDS);
+        // An older completion stamp does not guarantee a replayable object list.
+        #[cfg(windows)]
+        h.update(b"\0windows: pipeline inputs v1");
         Self { seed: *h.finalize().as_bytes(), bvh }
     }
 }
@@ -3286,6 +3289,9 @@ impl Shared {
     }
 
     fn adjust_width(&self, workers: usize) {
+        #[cfg(windows)]
+        let available = available_ram_bytes();
+        #[cfg(not(windows))]
         let available = std::fs::read_to_string("/proc/meminfo")
             .ok()
             .and_then(|info| status_bytes(&info, "MemAvailable:"));
@@ -3546,8 +3552,11 @@ fn build_prepared(
                 let started = Instant::now();
                 let vk = super::backend::initialized().unwrap();
                 let catalog = vk.object_store.catalog.as_ref().filter(|_| vk.keeps_objects());
-                let skip =
-                    !matches!(ready, Ready::Merged(..) | Ready::Family(..)) && catalog.is_some_and(|c| c.covered(&key));
+                // A catalog hit has hashes only. On Windows replay the job through
+                // the binary cache so we also capture stage, links and subgroup size.
+                let skip = !cfg!(windows)
+                    && !matches!(ready, Ready::Merged(..) | Ready::Family(..))
+                    && catalog.is_some_and(|c| c.covered(&key));
                 let (((built, refusal), objects, recovered), inside) = super::backend::time_job(|| {
                     super::object_store::catalog::recording(|| {
                         if skip {
@@ -4446,7 +4455,42 @@ fn process_rss_bytes() -> Option<u64> {
     }
 }
 
-fn workers(memory: Option<u64>) -> usize {
+#[cfg(windows)]
+pub fn available_ram_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+        Some(status.ull_avail_phys)
+    } else {
+        None
+    }
+}
+
+pub(super) fn workers(memory: Option<u64>) -> usize {
     let threads = super::compiler::host_threads();
     memory.map_or(threads, |bytes| threads.min((bytes / WORKER_BYTES) as usize).max(1))
 }
@@ -4584,6 +4628,8 @@ pub fn run(
             }
         }
     }
+    #[cfg(windows)]
+    super::objects::warm::begin_plan(vk.object_store_root())?;
     let mut by_source: HashMap<[u8; 32], Job> = HashMap::new();
     let (mut guesses, mut guessed) = (Vec::new(), HashSet::new());
     for (k, s) in compute.iter().enumerate() {
@@ -4619,6 +4665,13 @@ pub fn run(
     }
 
     let pool_workers = super::compiler::workers().max(1);
+    #[cfg(windows)]
+    note(&format!(
+        "Windows shader compilation: mode={} workers={pool_workers}/{} budget_mib={}",
+        if first_uses_only { "first" } else { "all" },
+        super::compiler::host_threads(),
+        memory.unwrap_or(0) >> 20
+    ));
     let heavy_permits = super::compiler::precompile_heavy_permits(memory, policy, pool_workers);
     super::compiler::set_heavy_permits(heavy_permits, process_rss_bytes);
     note(&format!("heavy compiles: {heavy_permits}"));
@@ -4904,6 +4957,8 @@ pub fn run(
         let p = snapshot(&shared, total);
         progress(&p);
         let c = &shared.counts;
+        #[cfg(windows)]
+        super::objects::warm::save_plan()?;
         report.checkpoint = true;
         report.done = p.done;
         report.total = total;
@@ -4963,6 +5018,8 @@ pub fn run(
     progress(&snapshot(&shared, total));
     drop(building);
     let _finalize = span_us("prep.finalize_us");
+    #[cfg(windows)]
+    note(&format!("Windows pipeline inputs: {}", super::objects::warm::save_plan()?));
     let retained = vk.keeps_objects() && !shared.counts.store_failed.load(Ordering::Relaxed);
     let failed = shared.counts.failed.load(Ordering::Relaxed);
     let retry = failed > shared.counts.failed_translation.load(Ordering::Relaxed);

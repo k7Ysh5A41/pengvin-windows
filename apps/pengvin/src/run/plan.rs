@@ -217,37 +217,7 @@ pub(crate) fn available_ram_mib() -> u64 {
     }
     #[cfg(windows)]
     {
-        #[repr(C)]
-        struct MemoryStatusEx {
-            dw_length: u32,
-            dw_memory_load: u32,
-            ull_total_phys: u64,
-            ull_avail_phys: u64,
-            ull_total_page_file: u64,
-            ull_avail_page_file: u64,
-            ull_total_virtual: u64,
-            ull_avail_virtual: u64,
-            ull_avail_extended_virtual: u64,
-        }
-        unsafe extern "system" {
-            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
-        }
-        let mut status = MemoryStatusEx {
-            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
-            dw_memory_load: 0,
-            ull_total_phys: 0,
-            ull_avail_phys: 0,
-            ull_total_page_file: 0,
-            ull_avail_page_file: 0,
-            ull_total_virtual: 0,
-            ull_avail_virtual: 0,
-            ull_avail_extended_virtual: 0,
-        };
-        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
-            status.ull_avail_phys / (1024 * 1024)
-        } else {
-            0
-        }
+        pengvin_gpu::d3d12x::precompile::available_ram_bytes().unwrap_or(0) >> 20
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -520,7 +490,7 @@ impl Plan {
             env: env(&self.settings, &self.driver, false, false),
             game: self.game.clone(),
             stamp: self.stamp.clone(),
-            memory_mib: self.memory_max_mib,
+            memory_mib: if cfg!(windows) { self.compile_memory_max_mib } else { self.memory_max_mib },
             scoped: self.scope,
             settings: self.settings.clone(),
             decided: self.decided.clone(),

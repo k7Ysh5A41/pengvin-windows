@@ -336,7 +336,10 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         pengvin_win32::psm::end_on_signals().map_err(anyhow::Error::msg)?;
         let run = &crate::settings::get().run;
         let smart = run.precompile == crate::settings::Precompile::Smart && !route_run();
-        pengvin_gpu::d3d12x::warm_objects(run.warm_objects, smart.then(|| title_dir.to_owned()));
+        let full = cfg!(windows) && run.precompile == crate::settings::Precompile::All;
+        if !full {
+            pengvin_gpu::d3d12x::warm_objects(run.warm_objects, smart.then(|| title_dir.to_owned()));
+        }
     }
     if execute && let Some(set) = &crate::settings::get().dev.title_set {
         let shadow = crate::settings::get().paths.cache.join(format!("{:08X}/title-set", title.id));
@@ -1039,6 +1042,12 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     let marks = pengvin_gpu::start_marks();
     if matches!(mode, Mode::Execute { play: true }) || pengvin_gpu::light::allocations_enabled() {
         crate::light::install(settings.run.performance_history);
+    }
+    // Restore objects only after the title has selected the device and layout.
+    // No game thread or startup timer can run until the workers have joined.
+    #[cfg(windows)]
+    if execute && settings.run.precompile == crate::settings::Precompile::All {
+        pengvin_gpu::d3d12x::warm_all_objects().map_err(anyhow::Error::msg)?;
     }
     let main = std::thread::Builder::new()
         .name("title main".into())

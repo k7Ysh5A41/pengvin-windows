@@ -42,6 +42,59 @@ pub(crate) fn read_planes(planes: &[Plane<'_>], extent: VkExtent2D, waits: &[(Vk
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+fn rgb_levels(pixels: &[u8]) -> (u8, u8, usize) {
+    let mut min = u8::MAX;
+    let mut max = 0;
+    let mut lit = 0;
+    for rgba in pixels.chunks_exact(4) {
+        let peak = rgba[0].max(rgba[1]).max(rgba[2]);
+        min = min.min(peak);
+        max = max.max(peak);
+        lit += usize::from(peak > 8);
+    }
+    (min, max, lit)
+}
+
+#[test]
+fn rgb_levels_ignore_alpha_and_count_only_visible_colour() {
+    assert_eq!(rgb_levels(&[0, 0, 0, 255, 8, 8, 8, 255, 0, 9, 0, 0, 1, 0, 53, 255]), (0, 53, 2));
+}
+
+/// Small asynchronous SDR samples before the performance overlay. Never save pixels.
+#[cfg(windows)]
+pub(crate) fn windows_planes(planes: &[Plane<'_>], frame: u64, waits: &[(VkSemaphore, u64)]) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+    static DRAWS: AtomicU64 = AtomicU64::new(0);
+    static HEAVY: AtomicBool = AtomicBool::new(false);
+    let i = FRAMES.fetch_add(1, Ordering::Relaxed);
+    if i >= 4800 || planes.is_empty() {
+        return;
+    }
+    let draws = super::drawn();
+    let previous = DRAWS.swap(draws, Ordering::Relaxed);
+    let first_heavy = i > 0 && draws.saturating_sub(previous) > 500 && !HEAVY.swap(true, Ordering::Relaxed);
+    if !first_heavy && !i.is_multiple_of(400) {
+        return;
+    }
+    let sample = |source: &'static str, layers: &[Plane<'_>]| {
+        let extent = VkExtent2D { width: 96, height: 54 };
+        let done: Done = Box::new(move |w, h, rgba| {
+            let (min, max, lit) = rgb_levels(rgba);
+            tracing::info!(frame, draws, source, min, max, lit, pixels = w * h, "Windows plane sample");
+        });
+        if let Err(why) = read_planes(layers, extent, waits, done) {
+            tracing::warn!(frame, source, %why, "Windows plane sample unavailable");
+        }
+    };
+    if planes.len() >= 2 {
+        sample("scene", &planes[..1]);
+        sample("ui", &planes[planes.len() - 1..]);
+    }
+    sample("composed", planes);
+}
+
 fn composer(ctx: &'static VkContext) -> Option<&'static Composer> {
     static COMPOSER: OnceLock<Option<Composer>> = OnceLock::new();
     COMPOSER

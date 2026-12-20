@@ -1,5 +1,6 @@
 //! The stage objects a run of the title makes are listed beside their stored binaries, and the
 //! next run makes the listed ones from those binaries on worker threads while the title starts.
+//! Windows full mode also records precompiled stages and restores both lists before title entry.
 //! The title's first ask for each then finds it in the registry instead of waiting on the driver
 //! in its frame. Nothing is compiled here: an input whose binary is not stored is passed over,
 //! and the title makes it as it would have.
@@ -26,10 +27,13 @@ pub(crate) const MAX_INPUTS: usize = 65_536;
 const MAX_WARMED: usize = 4_096;
 
 pub(in crate::d3d12x) fn available() -> u64 {
-    std::fs::read_to_string("/proc/meminfo")
+    #[cfg(windows)]
+    let bytes = super::super::precompile::available_ram_bytes();
+    #[cfg(not(windows))]
+    let bytes = std::fs::read_to_string("/proc/meminfo")
         .ok()
-        .and_then(|s| super::super::precompile::status_bytes(&s, "MemAvailable:"))
-        .unwrap_or(4 << 30)
+        .and_then(|s| super::super::precompile::status_bytes(&s, "MemAvailable:"));
+    bytes.unwrap_or(4 << 30)
 }
 
 pub(in crate::d3d12x) fn memory_budget() -> usize {
@@ -45,7 +49,14 @@ pub(in crate::d3d12x) fn memory_budget() -> usize {
 }
 
 fn object_limit() -> usize {
-    ((available() as usize / 64) / (64 << 10)).clamp(256, MAX_WARMED)
+    retention_limit(false, available())
+}
+
+fn retention_limit(full: bool, free: u64) -> usize {
+    if full && free >= 3 << 30 {
+        return usize::MAX;
+    }
+    ((free as usize / 64) / (64 << 10)).clamp(256, MAX_WARMED)
 }
 
 fn encode(input: &StageInput) -> [u8; RECORD] {
@@ -114,7 +125,41 @@ impl Noted {
     }
 }
 
-/// `Some` from the start of the title's process: nothing is listed in any other.
+// The precompile child has its own journal. Setting NOTED there would
+// enable the title's asynchronous cache writes and delay binary persistence.
+#[cfg(any(windows, test))]
+const PLAN: &str = "precompile.inputs";
+
+#[cfg(windows)]
+static PLANNED: std::sync::OnceLock<(std::path::PathBuf, Mutex<Noted>)> = std::sync::OnceLock::new();
+
+#[cfg(any(windows, test))]
+fn read_plan(path: &Path) -> std::io::Result<Vec<StageInput>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(compacted(&bytes, usize::MAX).0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(windows)]
+pub(in crate::d3d12x) fn begin_plan(root: &Path) -> Result<(), String> {
+    let path = root.join(PLAN);
+    let known = read_plan(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let noted = Noted { keys: known.iter().map(StageInput::key).collect(), ..Default::default() };
+    PLANNED.set((path, Mutex::new(noted))).map_err(|_| "duplicate precompile journal".to_owned())
+}
+
+#[cfg(windows)]
+pub(in crate::d3d12x) fn save_plan() -> Result<usize, String> {
+    let (path, queue) = PLANNED.get().ok_or("missing precompile journal")?;
+    let mut noted = queue.lock().unwrap_or_else(|e| e.into_inner());
+    append(path, &noted.unwritten).map_err(|e| format!("{}: {e}", path.display()))?;
+    noted.unwritten.clear();
+    Ok(noted.keys.len())
+}
+
+/// Only the title's process records actual use and history.
 static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
 
 pub(in crate::d3d12x) fn observe(key: [u8; 32]) -> Option<(u8, usize)> {
@@ -131,6 +176,19 @@ pub(crate) fn listing() -> bool {
 /// it made it, goes to the title.
 pub(crate) fn asked(input: &StageInput, object: &Arc<StageObject>) {
     if background() {
+        return;
+    }
+    #[cfg(windows)]
+    if let Some((_, queue)) = PLANNED.get() {
+        let mut noted = queue.lock().unwrap_or_else(|e| e.into_inner());
+        noted.push(input);
+        // Bound loss on a driver crash. The checkpoint and final flush propagate errors.
+        if noted.unwritten.len() == 512 * RECORD {
+            drop(noted);
+            if let Err(why) = save_plan() {
+                tracing::warn!(%why, "could not checkpoint shader inputs");
+            }
+        }
         return;
     }
     if let Some(noted) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -249,11 +307,22 @@ fn append(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     // A crash or failed rollback can leave a partial record. Never append behind it.
     let len = file.metadata()?.len();
     let before = len - len % RECORD as u64;
+    let truncate = |file: &std::fs::File| {
+        // Windows append handles lack the FILE_WRITE_DATA right used by set_len.
+        #[cfg(windows)]
+        {
+            let _ = file;
+            std::fs::File::options().write(true).open(path)?.set_len(before)
+        }
+        #[cfg(not(windows))]
+        file.set_len(before)
+    };
     if before != len {
-        file.set_len(before)?;
+        truncate(&file)?;
     }
-    file.write_all(bytes).inspect_err(|_| {
-        let _ = file.set_len(before);
+    let written = file.write_all(bytes);
+    written.inspect_err(|_| {
+        let _ = truncate(&file);
     })
 }
 
@@ -307,10 +376,74 @@ fn make(
     });
 }
 
+// Restore the complete set before entry. The normal background path waits for
+// the game to consume held objects, which would deadlock before the first draw.
+#[cfg(any(windows, test))]
+fn full_list(root: &Path) -> std::io::Result<Vec<StageInput>> {
+    let mut inputs = read_plan(&root.join(PLAN))?;
+    let mut keys: HashSet<_> = inputs.iter().map(StageInput::key).collect();
+    for input in compact(&root.join(FILE)) {
+        if keys.insert(input.key()) {
+            inputs.push(input);
+        }
+    }
+    Ok(inputs)
+}
+
+#[cfg(any(windows, test))]
+pub(in crate::d3d12x) fn check_plan(root: &Path) -> std::io::Result<()> {
+    let compute = StageInput {
+        translation: [1; 32],
+        stage: backend::VK_SHADER_STAGE_COMPUTE_BIT,
+        link: Link::default(),
+        subgroups: StageSubgroups::default(),
+    };
+    let pixel = StageInput { stage: backend::VK_SHADER_STAGE_FRAGMENT_BIT, ..compute };
+    let path = root.join(PLAN);
+    append(&path, &encode(&compute))?;
+    append(&path, &[1, 2, 3])?;
+    append(&path, &encode(&pixel))?;
+    append(&root.join(FILE), &encode(&compute))?;
+    if full_list(root)? != [compute, pixel] {
+        return Err(std::io::Error::other("pipeline inputs not restored after a torn write"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn start_all() -> Result<(), String> {
+    backend::ready()?;
+    let vk = backend::initialized().ok_or("Vulkan device not ready for pipeline warm-up")?;
+    let started = std::time::Instant::now();
+    let inputs = full_list(vk.object_store_root()).map_err(|why| format!("pipeline inputs: {why}"))?;
+    let history = vk.object_store.catalog.as_ref().map(|c| c.history()).unwrap_or_default();
+    let threads = super::super::precompile::workers(Some(available()));
+    let passed = AtomicUsize::new(0);
+    let total = inputs.len();
+    println!("Windows pipeline warm-up: {total} objects, {threads} workers, {} MiB available", available() >> 20);
+    let mut done = 0;
+    for batch in inputs.chunks(512) {
+        make(Registry::global(), vk, batch, &|key| vk.warm_object_binary(key), threads, &HELD, &passed);
+        done += batch.len();
+        HELD.trim(retention_limit(true, available()), &history);
+        println!("Windows pipeline warm-up: {done}/{total}, held {}, skipped {}",
+            HELD.len(), passed.load(Ordering::Relaxed));
+    }
+    vk.warm_families(true);
+    let skipped = passed.load(Ordering::Relaxed);
+    println!("Windows pipeline warm-up complete: restored={} skipped={skipped} held={} elapsed_ms={}",
+        total - skipped, HELD.len(), started.elapsed().as_millis());
+    start_listing(true, None, true);
+    Ok(())
+}
+
 /// Starts listing the objects the title makes, and with `warm` makes the ones earlier runs listed
-/// once the device is up. Called once, by the title's process only: the precompile makes its
-/// objects through the same path and must not list them.
+/// once the device is up. The precompile child never writes this title history.
 pub fn start(warm: bool, smart: Option<std::path::PathBuf>) {
+    start_listing(warm, smart, false);
+}
+
+fn start_listing(warm: bool, smart: Option<std::path::PathBuf>, prewarmed: bool) {
     WARMING.store(warm, Ordering::Relaxed);
     *NOTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Noted::default());
     let threads = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 8));
@@ -326,7 +459,7 @@ pub fn start(warm: bool, smart: Option<std::path::PathBuf>) {
                 std::thread::park_timeout(std::time::Duration::from_millis(50));
             };
             let path = vk.object_store_root().join(FILE);
-            let mut listed = compact(&path);
+            let mut listed = if !prewarmed { compact(&path) } else { Vec::new() };
             if let Some(game) = smart {
                 let launched = pengvin_linux::thread::spawn(
                     pengvin_linux::thread::Class::Background,
@@ -344,7 +477,7 @@ pub fn start(warm: bool, smart: Option<std::path::PathBuf>) {
                     tracing::warn!(%why,"no background shader worker");
                 }
             }
-            if warm && !listed.is_empty() {
+            if warm && !prewarmed && !listed.is_empty() {
                 let spawned = pengvin_linux::thread::spawn(
                     pengvin_linux::thread::Class::Background,
                     "pengvin-objects-warm",
@@ -418,10 +551,12 @@ pub fn start(warm: bool, smart: Option<std::path::PathBuf>) {
                     tracing::warn!(%why, "shader objects: no thread to make the listed ones with");
                 }
             }
-            vk.warm_families(warm);
+            if !prewarmed {
+                vk.warm_families(warm);
+            }
             loop {
                 if warm && HELD.len() > 256 {
-                    let cap = object_limit();
+                    let cap = retention_limit(prewarmed, available());
                     if HELD.len() > cap
                         && let Some(catalog) = &vk.object_store.catalog
                     {
@@ -540,6 +675,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn full_warm_up_retains_every_object_until_actual_memory_pressure() {
+        assert_eq!(retention_limit(true, 48 << 30), usize::MAX);
+        assert_eq!(retention_limit(true, 3 << 30), usize::MAX);
+        assert_eq!(retention_limit(true, 2 << 30), 512);
+        assert_eq!(retention_limit(false, 48 << 30), MAX_WARMED);
+    }
+
+    #[test]
+    fn full_warm_up_replays_beyond_the_resident_limit_and_deduplicates_title_hits() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(PLAN);
+        let mut plan = Noted::default();
+        for i in 0..=MAX_WARMED {
+            let mut stage = input(0, VK_SHADER_STAGE_COMPUTE_BIT, Some(32));
+            stage.translation[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            plan.push(&stage);
+            plan.push(&stage);
+        }
+        append(&path, &plan.unwritten).unwrap();
+        let mut title = Noted::default();
+        title.push(&input(0, VK_SHADER_STAGE_COMPUTE_BIT, Some(32)));
+        title.push(&input(0, VK_SHADER_STAGE_VERTEX_BIT, None));
+        append(&temp.path().join(FILE), &title.unwritten).unwrap();
+        let inputs = full_list(temp.path()).unwrap();
+        assert_eq!(inputs.len(), MAX_WARMED + 2);
+        assert_eq!(inputs.last().unwrap().stage, VK_SHADER_STAGE_VERTEX_BIT);
+
+        let registry = Registry::new(Box::new(|_| {}));
+        let driver = Driver::default();
+        let (held, passed) = (Held::new(), AtomicUsize::new(0));
+        for batch in inputs.chunks(512) {
+            make(&registry, &driver, batch, &|_| Some(vec![1; 16]), 4, &held, &passed);
+            held.trim(256, &HashMap::new());
+        }
+        assert_eq!(held.len(), 256);
+        assert_eq!(driver.binaries.load(Ordering::Relaxed), inputs.len());
+        assert_eq!(driver.compiles.load(Ordering::Relaxed), 0);
+        assert_eq!(passed.load(Ordering::Relaxed), 0);
     }
 
     #[test]

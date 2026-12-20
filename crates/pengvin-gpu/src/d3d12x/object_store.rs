@@ -815,10 +815,37 @@ fn check_entry(raw: &[u8]) -> Result<blake3::Hash, &'static str> {
     Ok(digest)
 }
 
+// Windows cannot lock a directory with File::open. A sibling file keeps the
+// same identity even while an exclusive holder removes the cache directory.
+fn directory_lock(path: &Path) -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        let mut name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?.to_owned();
+        name.push(".lock");
+        File::options().read(true).write(true).create(true).truncate(false).open(path.with_file_name(name))
+    }
+    #[cfg(not(windows))]
+    File::open(path)
+}
+
+#[cfg(any(windows, test))]
+pub fn check_shader_cache(root: &Path) -> std::io::Result<()> {
+    let dir = root.join("lease-test");
+    let first = hold_directory(&dir)?;
+    let second = hold_directory(&dir)?;
+    drop(first);
+    if idle_directory(&dir).is_some() {
+        return Err(std::io::Error::other("active shader cache was available for pruning"));
+    }
+    drop(second);
+    let _lease = idle_directory(&dir).ok_or_else(|| std::io::Error::other("shader cache stayed locked"))?;
+    super::objects::warm::check_plan(root)
+}
+
 fn hold_directory(path: &Path) -> std::io::Result<File> {
     loop {
         std::fs::create_dir_all(path)?;
-        let file = match File::open(path) {
+        let file = match directory_lock(path) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             result => result?,
         };
@@ -834,7 +861,7 @@ fn hold_directory(path: &Path) -> std::io::Result<File> {
 }
 
 fn idle_directory(dir: &Path) -> Option<File> {
-    let file = File::open(dir).ok()?;
+    let file = directory_lock(dir).ok()?;
     file.try_lock().ok()?;
     #[cfg(unix)]
     let alive = file.metadata().ok()?.nlink() != 0;
@@ -1040,6 +1067,12 @@ mod tests {
         let reader = scratch.store();
         let loaded = reader.load(&k);
         (loaded, reader.stats())
+    }
+
+    #[test]
+    fn cache_leases_block_pruning_until_the_last_reader_leaves() {
+        let temp = tempfile::tempdir().unwrap();
+        check_shader_cache(temp.path()).unwrap();
     }
 
     #[test]

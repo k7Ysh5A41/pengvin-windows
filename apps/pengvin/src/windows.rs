@@ -413,6 +413,11 @@ fn check_paths() -> Result<()> {
 pub fn check(cpu_only: bool) -> Result<()> {
     check_paths().context("Windows portable folders")?;
     check_game_folder().context("Windows game location")?;
+    {
+        let scratch = tempfile::tempdir_in(pengvin_core::paths::home())?;
+        pengvin_gpu::d3d12x::check_shader_cache(scratch.path()).context("shader cache leases and warm-up journal")?;
+        eprintln!("Windows shader cache locks / pipeline inputs / partial write recovery OK");
+    }
     eprintln!("[1/5] Windows child process / inherited handles");
     round_trip().context("process handoff")?;
     eprintln!("[2/5] Windows title address range / 64 KiB");
@@ -633,9 +638,11 @@ fn launch(game: Option<PathBuf>) -> Result<ExitStatus> {
     let log = logs.join(format!("{}-{}.log", crate::run::clock::compact(crate::run::clock::now()), std::process::id()));
     let mut output = File::create_new(&log)?;
     eprintln!("游戏目录  {}\n启动日志  {}", dir.display(), log.display());
-    writeln!(output, "PengVIn Windows  {}  --precompile off", dir.display())?;
+    const PRECOMPILE: &str = "all";
+    eprintln!("正在检查全量着色器缓存。首次编译可能耗时较长，管线预热完成后自动启动游戏。");
+    writeln!(output, "PengVIn Windows  {}  --precompile {PRECOMPILE}", dir.display())?;
     let mut process = Command::new(exe)
-        .args(["run", "--profile", "default", "--precompile", "off", "--game"])
+        .args(["run", "--profile", "default", "--precompile", PRECOMPILE, "--game"])
         .arg(dir)
         .stderr(Stdio::from(output.try_clone()?))
         .stdout(Stdio::from(output.try_clone()?))

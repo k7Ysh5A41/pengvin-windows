@@ -322,9 +322,11 @@ pub fn pass(
     };
     match passed {
         Passed::Done => {}
+        #[cfg(windows)]
+        Passed::Failed if wanted == Precompile::All => reporter.note("shaders: full precompile failed, launch stopped"),
         Passed::Failed => reporter.note("shaders: precompiling stopped; what it did not reach compiles in game"),
         Passed::Interrupted => {
-            reporter.note("shaders: precompiling interrupted; what it did not reach compiles in game");
+            reporter.note("shaders: precompiling interrupted");
         }
     }
     reporter.event(Event::Phase {

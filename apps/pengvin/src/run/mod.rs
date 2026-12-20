@@ -466,9 +466,12 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
     let _awake = record::keep_gpus_awake(&plan.gpus);
     let steps = plan.steps();
     let unit = format!("pengvin-shaders-{}", std::process::id());
-    let passed = precompile::pass(&steps, plan.settings.run.precompile, Some(&unit), reporter, Some(&log), true);
-    if passed? == Passed::Interrupted {
-        return Ok(ExitCode::from(130));
+    let mode = plan.settings.run.precompile;
+    match precompile::pass(&steps, mode, Some(&unit), reporter, Some(&log), true)? {
+        Passed::Interrupted => return Ok(ExitCode::from(130)),
+        #[cfg(windows)]
+        Passed::Failed if mode == Precompile::All => return Ok(ExitCode::FAILURE),
+        _ => {}
     }
 
     let dump_path = logs.join(format!("{run}.gpu.dump"));
