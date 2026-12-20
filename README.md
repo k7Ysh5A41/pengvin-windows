@@ -15,11 +15,13 @@
 
 This fork (`pengvin-windows`) ports PengVIn natively to **Windows x86-64 + Intel CPU + NVIDIA GPU** without POSIX/Wine translation layers:
 
-- **Intel CPU**: Native AVX2/FMA/BMI1/BMI2 dirty-page scanning (`vmovdqu ymm` inline assembly), hybrid P-core / E-core topology detection & thread pinning via `GetLogicalProcessorInformationEx` + `SetThreadSelectedCpuSets` / affinity masks, high-resolution waitable timers (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) + QPC monotonic clocks.
+- **Intel CPU**: Native AVX2/FMA/BMI1/BMI2 dirty-page scanning (`vmovdqu ymm` inline assembly), hybrid P-core / E-core topology detection & thread pinning via `GetLogicalProcessorInformationEx` + `SetThreadGroupAffinity`, high-resolution waitable timers (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) + QPC monotonic clocks.
 - **NVIDIA GPU**: Direct `vulkan-1.dll` loading with `VK_KHR_win32_surface`, `Wave64::Paired` / Warp-32 shader lowering, `Descriptors::Indexed` / `Addresses::Rebased`, `VK_KHR_ray_query` / RT Core acceleration structure sparse fallback, native **NVIDIA Reflex (`VK_NV_low_latency2`)** sleep & markers, and `pengvin_dlss.dll` / `pengvin_rr.dll` native hooks.
 - **Native Windows Subsystems**: Per-pool `CreateFileMappingW` + 64 KiB-aligned `VirtualAlloc2` placeholders / `MapViewOfFile3` / `UnmapViewOfFile2` + VEH hybrid dirty tracking (`MEM_WRITE_WATCH` + `GetWriteWatch` fast path on pure anonymous reservations), event-driven **WASAPI** shared-mode audio with MMCSS `"Pro Audio"` boost, **XInput** gamepads, `BCryptGenRandom`, `GetLocalTime` / `_localtime64_s`, `DisplayConfigGetDeviceInfo` HDR luminance query, and loopback TCP benchmark acknowledgement IPC.
 
 > **Verification Note**: Cross-compiled cleanly to PE32+ (`x86_64-pc-windows-gnu`) and regression-tested on Linux. Windows/Intel/NVIDIA runtime execution cannot be tested on the Linux build environment.
+>
+> **Detailed Engineering Handoff**: See [HANDOFF.md](HANDOFF.md) for the full file map, architecture notes, exact verification results, known runtime risks, and local Windows/Intel/NVIDIA testing & tuning playbook.
 
 ### Build on Windows (`build-windows.ps1`)
 
@@ -38,11 +40,11 @@ This fork (`pengvin-windows`) ports PengVIn natively to **Windows x86-64 + Intel
 
 本仓库（`pengvin-windows`）将 PengVIn 原生移植到 **Windows x86-64 + Intel CPU + NVIDIA GPU**，不依赖 POSIX/Wine 转译层，直接对接 Windows 与硬件原生 API：
 
-- **Intel CPU**：原生 AVX2/FMA/BMI1/BMI2 脏页扫描（`vmovdqu ymm` 内联汇编）、基于 `GetLogicalProcessorInformationEx` 的大小核（P-core/E-core）拓扑识别与线程绑核、高精度可等待定时器与 QPC 单调时钟。
+- **Intel CPU**：原生 AVX2/FMA/BMI1/BMI2 脏页扫描（`vmovdqu ymm` 内联汇编）、基于 `GetLogicalProcessorInformationEx` + `SetThreadGroupAffinity` 的大小核（P-core/E-core）拓扑识别与线程绑核、高精度可等待定时器与 QPC 单调时钟。
 - **NVIDIA GPU**：直连 `vulkan-1.dll` 与 `VK_KHR_win32_surface`、Warp-32（`Wave64::Paired`）着色器降级、`VK_KHR_ray_query` 光追稀疏回退、原生 **NVIDIA Reflex（`VK_NV_low_latency2`）** 低延迟睡眠与标记，以及 `pengvin_dlss.dll` / `pengvin_rr.dll` 加载入口。
 - **原生 Windows 子系统**：`CreateFileMappingW` + `VirtualAlloc2` 64 KiB 占位符 / `MapViewOfFile3` / `UnmapViewOfFile2` + `MEM_WRITE_WATCH`/`GetWriteWatch` 与 VEH 混合脏页追踪、事件驱动 **WASAPI**（含 `AvSetMmThreadCharacteristicsW("Pro Audio")`）、**XInput** 手柄、`DisplayConfigGetDeviceInfo` HDR 亮度查询与原生 Win32 进程监督。
 
-> **验证说明**：已在 Linux 环境中完成 `x86_64-pc-windows-gnu` PE32+ 交叉编译、导入表检查及 Linux 回归测试；由于无 Windows/Intel/NVIDIA 真机环境，运行时表现需在目标机器实测。
+> **验证说明**：已在 Linux 环境中完成 `x86_64-pc-windows-gnu` PE32+ 交叉编译、导入表检查及 Linux 回归测试；由于无 Windows/Intel/NVIDIA 真机环境，运行时表现需在目标机器实测。完整交接信息（文件清单、已知风险、测试与调优步骤）见 [HANDOFF.md](HANDOFF.md)。
 
 ## Requirements
 
