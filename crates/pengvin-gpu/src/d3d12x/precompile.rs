@@ -20,6 +20,8 @@ use crate::vk::host::PrecompileBuckets;
 
 #[cfg(any(windows, test))]
 mod amd;
+#[cfg(any(windows, test))]
+mod spirv_opt;
 mod graphics;
 pub(super) mod smart;
 #[cfg(windows)]
@@ -3626,6 +3628,10 @@ fn build_prepared(
                     let line = failed_line(&describe(&shared.programs.uses, &shared.programs.origins, job), &key, refusal.as_ref());
                     let whose = match refusal.as_ref().map(|r| &r.why) {
                         Some(pipeline::Why::Translation(_)) => Some(REFUSED_BY_TRANSLATION),
+                        // A single failed helper must not permanently block
+                        // a shader in a later run with a fixed compiler.
+                        #[cfg(windows)]
+                        Some(pipeline::Why::Driver(why)) if windows::driver::deferred() == Some(why.as_str()) => None,
                         Some(pipeline::Why::Driver(_)) => Some(REFUSED_BY_DRIVER),
                         _ => None,
                     };
@@ -5126,6 +5132,13 @@ pub fn run(
     let _finalize = span_us("prep.finalize_us");
     #[cfg(windows)]
     note(&format!("Windows pipeline inputs: {}", super::objects::warm::save_plan()?));
+    #[cfg(windows)]
+    if let Some(why) = windows::driver::deferred() {
+        // Preserve the work without writing either completion marker or
+        // handing the failed shader back to a live game process.
+        flush_state();
+        return Err(format!("other jobs finished; incomplete shader plan, no driver retry: {why}"));
+    }
     let retained = vk.keeps_objects() && !shared.counts.store_failed.load(Ordering::Relaxed);
     let failed = shared.counts.failed.load(Ordering::Relaxed);
     let retry = failed > shared.counts.failed_translation.load(Ordering::Relaxed);

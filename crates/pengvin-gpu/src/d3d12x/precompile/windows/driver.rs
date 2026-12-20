@@ -1,6 +1,6 @@
 //! The 16 CPU workers share a small number of driver processes. An
 //! interrupted request must never replay in the process holding the cache.
-use super::super::amd;
+use super::super::{amd, spirv_opt};
 use std::io::{self, Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -16,7 +16,16 @@ use crate::vk::ffi::VkShaderEXT;
 
 pub const DRIVER_COMMAND: &str = "--windows-shader-worker";
 const MAX_BYTES: usize = 64 << 20;
-const HELLO: &[u8; 4] = b"PVD1";
+const HELLO: &[u8; 4] = b"PVD2";
+// Outside the binary length range. Only confirmed access violations
+// after an isolated submission can be handled as a single failed job.
+const SUBMITTING: u32 = u32::MAX;
+const REJECTED: u32 = u32::MAX - 1;
+const ACCESS_VIOLATION: u32 = 0xc0000005;
+
+fn isolated_compute(stage: u32, words: usize) -> bool {
+    stage == crate::vk::ffi::VK_SHADER_STAGE_COMPUTE_BIT && words >= amd::EXTRA_LARGE
+}
 
 // One Pass per step process. Never hold PROCESSES during compilation.
 static PIPES: [Mutex<Option<Pipe>>; amd::MAX] = [const { Mutex::new(None) }; amd::MAX];
@@ -87,6 +96,20 @@ pub(super) fn adjust(imports: usize) {
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static FAILED: OnceLock<String> = OnceLock::new();
+// One precompile pass per process. Let unrelated jobs finish after one
+// isolated failure, but never replay its SPIR-V or bless a partial plan.
+static DEFERRED: OnceLock<([u8; 32], String)> = OnceLock::new();
+
+pub(in crate::d3d12x::precompile) fn deferred() -> Option<&'static str> {
+    DEFERRED.get().map(|(_, why)| why.as_str())
+}
+
+fn blocked(key: &[u8; 32]) -> Option<&'static str> {
+    DEFERRED
+        .get()
+        .filter(|(failed, _)| failed == key)
+        .map(|(_, why)| why.as_str())
+}
 static QUEUED: AtomicUsize = AtomicUsize::new(0);
 
 pub(in crate::d3d12x::precompile) struct Pass {
@@ -194,7 +217,7 @@ pub(super) fn stats() -> String {
     let memory = super::super::windows_memory();
     let mib = |n: Option<u64>| n.map_or_else(|| "unknown".into(), |n| (n >> 20).to_string());
     let mut text = format!(
-        "helpers={} limit={} units={}/{} headroom_mib={} ram_mib={} commit_mib={} imported={} driver_queue={} large_overlaps={}",
+        "helpers={} limit={} units={}/{} headroom_mib={} ram_mib={} commit_mib={} imported={} driver_queue={} large_overlaps={} deferred={}",
         processes.len(),
         SLOTS.limit(),
         SLOTS.load(),
@@ -204,7 +227,8 @@ pub(super) fn stats() -> String {
         mib(memory.map(|(_, commit)| commit)),
         imported(),
         QUEUED.load(Ordering::Relaxed),
-        OVERLAPS.load(Ordering::Relaxed)
+        OVERLAPS.load(Ordering::Relaxed),
+        usize::from(deferred().is_some())
     );
     for process in processes.iter() {
         if let Some((start, stage, words)) = process.stage {
@@ -249,6 +273,8 @@ struct Pipe {
     tx: Option<ChildStdin>,
     rx: ChildStdout,
     ready: bool,
+    submitting: bool,
+    rejected: bool,
 }
 
 impl Pipe {
@@ -263,6 +289,8 @@ impl Pipe {
             tx: child.stdin.take(),
             rx: child.stdout.take().unwrap(),
             ready: false,
+            submitting: false,
+            rejected: false,
         };
         PROCESSES
             .lock()
@@ -298,6 +326,8 @@ impl Pipe {
             return Err(io::Error::other("SPIR-V size outside pipe limits"));
         }
         self.ready = false;
+        self.submitting = false;
+        self.rejected = false;
         let tx = self.tx.as_mut().unwrap();
         for value in [
             len as u32,
@@ -311,24 +341,28 @@ impl Pipe {
         // SAFETY: all bytes of these initialized u32s are readable. Both
         // ends are the same Windows x64 executable (little endian).
         tx.write_all(unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), len) })?;
-        let size = read_word(&mut self.rx)?;
-        if size == 0 {
+        let mut size = read_word(&mut self.rx)?;
+        if size == SUBMITTING {
+            self.submitting = true;
+            size = read_word(&mut self.rx)?;
+        }
+        if size == 0 || size == REJECTED {
             let n = read_word(&mut self.rx)?;
             let why = read_block(&mut self.rx, n as usize)?;
+            self.rejected = size == REJECTED && !self.submitting;
             return Err(io::Error::other(String::from_utf8_lossy(&why).into_owned()));
         }
         let binary = read_block(&mut self.rx, size as usize)?;
         self.ready = true;
+        self.submitting = false;
         Ok(binary)
     }
 }
 
-impl Drop for Pipe {
-    fn drop(&mut self) {
+impl Pipe {
+    fn finish(&mut self) -> Option<u32> {
         let mut processes = PROCESSES.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(i) = processes.iter().position(|p| p.child.id() == self.pid) else {
-            return;
-        };
+        let i = processes.iter().position(|p| p.child.id() == self.pid)?;
         let mut child = processes.swap_remove(i).child;
         *FINISHED.lock().unwrap_or_else(|e| e.into_inner()) +=
             super::cpu_time(child.as_raw_handle()).unwrap_or_default();
@@ -344,16 +378,56 @@ impl Drop for Pipe {
         if status != pengvin_linux::winapi::WAIT_OBJECT_0 {
             let _ = child.kill();
         }
-        if let Ok(exit) = child.wait()
-            && !exit.success()
-        {
-            eprintln!(
-                "Windows shader helper pid={} exit=0x{:08x}",
-                self.pid,
-                exit.code().unwrap_or(-1) as u32
-            );
+        let code = child.wait().ok()?.code()? as u32;
+        if code != 0 {
+            eprintln!("Windows shader helper pid={} exit=0x{code:08x}", self.pid);
+        }
+        Some(code)
+    }
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        if self.tx.is_some() {
+            self.finish();
         }
     }
+}
+
+fn isolate_error(
+    pipe: &mut Option<Pipe>,
+    key: &[u8; 32],
+    stage: u32,
+    words: usize,
+    error: &io::Error,
+) -> String {
+    let pid = pipe.as_ref().map_or(0, |p| p.pid);
+    let mut why = format!(
+        "Windows shader helper pid={pid} stage={stage:#x} words={words} key={} stopped: {error}",
+        super::super::hex(key)
+    );
+    if isolated_compute(stage, words)
+        && let Some(mut worker) = pipe.take()
+    {
+        let code = worker.finish();
+        let violation = worker.submitting && code == Some(ACCESS_VIOLATION);
+        let rejected = worker.rejected && code == Some(0);
+        if violation {
+            why.push_str(" (0xc0000005 during driver submission)");
+        }
+        if (violation || rejected)
+            && failure().is_none()
+            && !super::display::reset()
+            && DEFERRED.set((*key, why.clone())).is_ok()
+        {
+            eprintln!("Windows isolated shader deferred; continuing other jobs: {why}");
+            return why;
+        }
+    }
+    // Includes errors before the driver call, unconfirmed EOF, failed
+    // imports, device loss, and a second distinct isolated failure.
+    let _ = FAILED.set(why.clone());
+    why
 }
 
 fn run_limited<T>(
@@ -421,7 +495,7 @@ pub(in crate::d3d12x) fn compile(
     };
     let identity = vk.object_store.identity;
     run_limited(words.len(), headroom, |pipe| {
-        if let Some(why) = failure() {
+        if let Some(why) = failure().or_else(|| blocked(key)) {
             return Err(why.to_owned());
         }
         let result = vk
@@ -453,17 +527,7 @@ pub(in crate::d3d12x) fn compile(
                 }
                 Ok(Some(made))
             }
-            Err(error) => {
-                let why = format!(
-                    "Windows shader helper pid={} stage={:#x} words={} key={} stopped: {error}",
-                    pipe.as_ref().map_or(0, |p| p.pid),
-                    desc.stage,
-                    words.len(),
-                    super::super::hex(key)
-                );
-                let _ = FAILED.set(why.clone());
-                Err(why)
-            }
+            Err(error) => Err(isolate_error(pipe, key, desc.stage, words.len(), &error)),
         }
     })
 }
@@ -511,27 +575,56 @@ pub fn serve() -> io::Result<()> {
         let subgroup = read_word(&mut rx)?;
         let data = read_block(&mut rx, len as usize)?;
         let binary = if let Some(compiler) = &compiler {
-            let mut words: Vec<_> = data
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| u32::from_le_bytes(*b))
-                .collect();
-            drop(data);
-            // Only a real AMD driver cache miss reaches this worker. Keep
-            // the original module and its keys intact in the parent.
-            if stage == crate::vk::ffi::VK_SHADER_STAGE_COMPUTE_BIT && words.len() >= 768 * 1024 {
-                let start = Instant::now();
-                let original = words.len();
-                let loops = pengvin_shader::spirv::compact_compute(&mut words);
+            let original = data.len() / 4;
+            let start = Instant::now();
+            let words = if isolated_compute(stage, original) {
+                // Start from the original patched module, not the output
+                // of the in-house SSA pass that failed on this workload.
+                let result = spirv_opt::optimize(&spirv_opt::path(), &data);
+                let words = match result {
+                    Ok(words) => words,
+                    Err(error) => {
+                        let tag = if error.kind() == io::ErrorKind::InvalidData {
+                            REJECTED
+                        } else {
+                            0
+                        };
+                        let why = format!("SPIRV-Tools: {error} (check deps/spirv-tools)");
+                        tx.write_all(&tag.to_le_bytes())?;
+                        tx.write_all(&(why.len() as u32).to_le_bytes())?;
+                        tx.write_all(why.as_bytes())?;
+                        tx.flush()?;
+                        return Ok(());
+                    }
+                };
                 eprintln!(
-                    "Windows AMD compute pid={} words={original} submitted={} dont_unroll={loops} isolated={} prepare_ms={}",
+                    "Windows AMD SPIRV-Tools validated pid={} words={original} submitted={} prepare_ms={}",
                     std::process::id(),
                     words.len(),
-                    original >= amd::EXTRA_LARGE,
                     start.elapsed().as_millis()
                 );
-            }
+                tx.write_all(&SUBMITTING.to_le_bytes())?;
+                tx.flush()?;
+                words
+            } else {
+                let mut words: Vec<_> = data
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| u32::from_le_bytes(*b))
+                    .collect();
+                if stage == crate::vk::ffi::VK_SHADER_STAGE_COMPUTE_BIT && original >= 768 * 1024 {
+                    let loops = pengvin_shader::spirv::compact_compute(&mut words);
+                    eprintln!(
+                        "Windows AMD compute pid={} words={original} submitted={} dont_unroll={loops} isolated=false prepare_ms={}",
+                        std::process::id(),
+                        words.len(),
+                        start.elapsed().as_millis()
+                    );
+                }
+                words
+            };
+            drop(data);
             match compiler.compile(&ShaderObjectDesc {
                 stage,
                 next_stage,
@@ -552,6 +645,12 @@ pub fn serve() -> io::Result<()> {
             if stage == 0 {
                 // CPU smoke test: simulate a helper exiting mid-request.
                 return Ok(());
+            }
+            if isolated_compute(stage, data.len() / 4) {
+                // CPU test only. Return a simulated status, never cause a fault.
+                tx.write_all(&SUBMITTING.to_le_bytes())?;
+                tx.flush()?;
+                std::process::exit(ACCESS_VIOLATION as i32);
             }
             if (stage, next_stage, flags, subgroup) != (1, 16, 0, 32) {
                 return Err(io::Error::other("stage metadata changed"));
@@ -648,6 +747,32 @@ pub(super) fn check() -> io::Result<()> {
     }
     let width = SLOTS.limit();
     if mode == Mode::Auto {
+        let tool = spirv_opt::path();
+        spirv_opt::check(&tool)?;
+        eprintln!("Windows SPIRV-Tools validation / binary pipes OK");
+
+        // Verify that one isolated exit closes its pipe and only blocks
+        // that stage. The next eight echo jobs must all be able to run.
+        let words = vec![0u32; amd::EXTRA_LARGE];
+        let desc = ShaderObjectDesc {
+            stage: crate::vk::ffi::VK_SHADER_STAGE_COMPUTE_BIT,
+            next_stage: 0,
+            flags: 0,
+            required_subgroup_size: None,
+            code: ShaderCode::Spirv(&words),
+        };
+        let mut pipe = None;
+        let error = exchange(&mut pipe, 0, [0; 32], &desc, &words)
+            .expect_err("expected simulated helper exit");
+        let why = isolate_error(&mut pipe, &[1; 32], desc.stage, words.len(), &error);
+        if pipe.is_some()
+            || blocked(&[1; 32]) != Some(why.as_str())
+            || blocked(&[2; 32]).is_some()
+            || FAILED.get().is_some()
+        {
+            return Err(io::Error::other("failed to isolate the simulated exit"));
+        }
+        eprintln!("Windows isolated shader exit / no replay OK");
         let first = SLOTS.acquire(1_193_304, max_large, || free);
         let second = SLOTS.acquire(1_207_266, max_large, || free);
         if !SLOTS.full() || SLOTS.load() != amd::MAX {

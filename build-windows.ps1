@@ -55,6 +55,12 @@ if ($LASTEXITCODE -ne 0) {
 $profile = if ($DebugBuild) { "debug" } else { "release" }
 $exe = Join-Path $PSScriptRoot "target\$target\$profile\pengvin.exe"
 if (Test-Path $exe) {
+    $tool = Get-Command 'spirv-opt.exe' -ErrorAction SilentlyContinue
+    if ($tool) {
+        & "$PSScriptRoot\scripts\stage-spirv-tools.ps1" -Bin (Split-Path $tool.Source) -Destination (Split-Path $exe)
+    } else {
+        Write-Warning 'Install SPIRV-Tools to enable isolated AMD compute shader validation.'
+    }
     $sizeMb = [Math]::Round((Get-Item $exe).Length / 1MB, 2)
     Write-Host "==> Built $exe ($sizeMb MiB)" -ForegroundColor Green
     Write-Host "==> Ensure latest NVIDIA Game Ready/Studio driver (Vulkan 1.3+) is installed." -ForegroundColor Yellow

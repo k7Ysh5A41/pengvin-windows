@@ -24,7 +24,7 @@ jobs:
         run: |
           rustup target add x86_64-pc-windows-gnu
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-glslang"
+          & C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-glslang mingw-w64-x86_64-spirv-tools"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $bin = 'C:\msys64\mingw64\bin'
           if (!(Test-Path "$bin\glslangValidator.exe")) {
@@ -40,6 +40,10 @@ jobs:
           $caller = Join-Path $env:RUNNER_TEMP 'other working directory'
           New-Item -ItemType Directory -Path $root, $caller | Out-Null
           Copy-Item '.\target\x86_64-pc-windows-gnu\debug\pengvin.exe', '.\Check-Windows.cmd', '.\Start-Faster.cmd' -Destination $root
+          & '.\scripts\stage-spirv-tools.ps1' -Bin 'C:\msys64\mingw64\bin' -Destination $root
+          Get-ChildItem -File "$root\deps\spirv-tools" | ForEach-Object {
+            Write-Host "SPIRV-Tools package $($_.Name) $((Get-FileHash -LiteralPath $_.FullName).Hash)"
+          }
           Set-Location $caller
           $env:APPDATA = Join-Path $caller 'roaming'
           $env:LOCALAPPDATA = Join-Path $caller 'local'
@@ -54,6 +58,9 @@ jobs:
           & "$root\Start-Faster.cmd" --cpu-only
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (!(Select-String -Quiet -Path "$root\logs\launch\WinCheck-*.log" -SimpleMatch 'large_mode=auto initial=4 tested=8')) { throw 'Adaptive shader test did not reach 8 helpers' }
+          foreach ($mark in 'Windows SPIRV-Tools validation / binary pipes OK','Windows isolated shader exit / no replay OK') {
+            if (!(Select-String -Quiet -Path "$root\logs\launch\WinCheck-*.log" -SimpleMatch $mark)) { throw "Missing self-test marker $mark" }
+          }
           if ($env:PENGVIN_WIN10_PARALLEL) { throw 'Shader setting leaked into parent' }
           if (!(Test-Path "$root\temp")) { throw 'Missing portable temp directory' }
           if (Get-ChildItem -Force $caller) { throw 'Unexpected data outside portable folder' }
