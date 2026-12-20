@@ -1,0 +1,52 @@
+name: Windows host smoke test
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/windows-smoke.yml', 'apps/pengvin/src/windows.rs', 'crates/pengvin-core/src/paths.rs', 'Check-Windows.cmd']
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install GNU toolchain and shader compiler
+        shell: pwsh
+        run: |
+          rustup target add x86_64-pc-windows-gnu
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-glslang"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $bin = 'C:\msys64\mingw64\bin'
+          if (!(Test-Path "$bin\glslangValidator.exe")) {
+            Copy-Item "$bin\glslang.exe" "$bin\glslangValidator.exe"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+      - name: Build command-line runtime
+        run: cargo build --locked --target x86_64-pc-windows-gnu --no-default-features -p pengvin
+      - name: Test Windows startup, handoff and guest address allocation
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'PengVIn portable 测试'
+          $caller = Join-Path $env:RUNNER_TEMP 'other working directory'
+          New-Item -ItemType Directory -Path $root, $caller | Out-Null
+          Copy-Item '.\target\x86_64-pc-windows-gnu\debug\pengvin.exe', '.\Check-Windows.cmd' -Destination $root
+          Set-Location $caller
+          $env:APPDATA = Join-Path $caller 'roaming'
+          $env:LOCALAPPDATA = Join-Path $caller 'local'
+          & "$root\pengvin.exe" --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$root\Check-Windows.cmd" --cpu-only
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Test-Path "$root\logs\launch\WinCheck-*.log")) { throw 'Missing portable log' }
+          if (!(Test-Path "$root\temp")) { throw 'Missing portable temp directory' }
+          if (Get-ChildItem -Force $caller) { throw 'Unexpected data outside portable folder' }

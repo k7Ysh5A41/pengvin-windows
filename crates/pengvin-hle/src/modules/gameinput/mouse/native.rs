@@ -1,0 +1,432 @@
+//! On X11 the wheel's pointer stays locked and hidden (Xwayland lets a client warp only a hidden pointer), so it is ours alone.
+
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::LazyLock;
+use pengvin_probe::Mutex;
+use std::time::{Duration, Instant};
+
+use pengvin_win32::window;
+use pengvin_win32::x11::Pointer;
+
+use super::{
+    DRIVING, KeyState, Motion, NativeMouse, PadState, WANTED, frame_pad, in_minigame,
+    in_wheel, lock, minigame_edge, native_input, pc_keyboard, pc_pad, route_motion, unblocked,
+    WHEEL_COUNTS_PER_HEIGHT, wheel_slot_stick, wheel_units,
+};
+
+#[derive(Default)]
+struct Capture {
+    captured: bool,
+    anchor: Option<(i32, i32)>,
+    motion: Motion,
+    raw_delta: (i32, i32),
+    wheel: i32,
+    wheel_ptr: (f32, f32),
+    wheel_hint: Option<Instant>,
+    wheel_free: bool,
+    wheel_stale: Option<(i32, i32)>,
+    minigame: Option<(f32, f32)>,
+    blocked: u8,
+    keys: u8,
+    held: u8,
+}
+
+static CAPTURE: LazyLock<Mutex<Capture>> = LazyLock::new(|| Mutex::new(Capture::default()));
+
+const KEYS: [u8; 5] = [0x70, 0x71, 0xC0, b'F', 0x1B];
+const F1: u8 = 1 << 0;
+const TOGGLE: u8 = (1 << 1) | (1 << 2);
+const F: u8 = 1 << 3;
+const ESC: u8 = 1 << 4;
+
+fn buttons(pointer: &Pointer) -> u8 {
+    [
+        pointer.buttons[0],
+        pointer.buttons[1],
+        pointer.buttons[2],
+        pointer.side[0],
+        pointer.side[1],
+    ]
+    .iter()
+    .enumerate()
+    .fold(0, |bits, (i, &down)| bits | (u8::from(down) << i))
+}
+
+fn layout_keys(state: &mut Capture) {
+    let mut down = window::keys_down();
+    if pengvin_loader::mods::is_active() {
+        down.retain(|&vk| !pengvin_loader::mods::captures(vk));
+    }
+    let now = KEYS
+        .iter()
+        .enumerate()
+        .fold(0u8, |bits, (i, vk)| bits | (u8::from(down.contains(vk)) << i));
+    let pressed = now & !state.keys;
+    state.keys = now;
+    if pressed & TOGGLE != 0 {
+        let captured = !WANTED.fetch_xor(true, Relaxed);
+        tracing::info!(captured, "mouse look capture toggled");
+    }
+    if native_input() {
+        return;
+    }
+    if pressed & ESC != 0 && WANTED.swap(false, Relaxed) {
+        tracing::info!(captured = false, "mouse look capture released on Esc");
+    }
+    if pressed & F != 0 {
+        let driving = !DRIVING.fetch_xor(true, Relaxed);
+        tracing::info!(driving, "PC controls layout switched by F (enter/exit vehicle)");
+    }
+    if pressed & F1 != 0 {
+        let driving = !DRIVING.fetch_xor(true, Relaxed);
+        tracing::info!(driving, "PC controls layout switched");
+    }
+}
+
+fn acquire(state: &mut Capture, held: u8) {
+    window::set_pointer_locked(true);
+    let (keys, last) = (state.keys, state.held);
+    *state = Capture {
+        captured: true,
+        blocked: held,
+        keys,
+        held: last,
+        ..Capture::default()
+    };
+}
+
+fn release(state: &mut Capture, reason: &'static str) {
+    if state.wheel_free {
+        window::set_pointer_confined(false);
+    }
+    if state.captured {
+        window::set_pointer_locked(false);
+        tracing::info!(reason, "mouse look capture let go");
+    }
+    let (keys, held) = (state.keys, state.held);
+    *state = Capture {
+        keys,
+        held,
+        ..Capture::default()
+    };
+}
+
+fn motion(state: &mut Capture, pointer: &Pointer) -> (i32, i32) {
+    if let Some(delta) = window::take_pointer_delta() {
+        return delta;
+    }
+    let (mx, my) = (pointer.width / 2, pointer.height / 2);
+    match state.anchor {
+        Some((ax, ay)) if pointer.same_screen => {
+            let delta = (pointer.x - ax, pointer.y - ay);
+            if delta != (0, 0) {
+                state.anchor = window::warp_pointer(mx, my);
+            }
+            delta
+        }
+        Some(_) => (0, 0),
+        None => {
+            state.anchor = window::warp_pointer(mx, my);
+            (0, 0)
+        }
+    }
+}
+
+/// Whether the pointer is hidden over the title window because keyboard and mouse are off.
+static HIDDEN_FOR_PAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn allow_look(state: &mut Capture, keyboard_mouse: bool, mod_cursor: bool) -> bool {
+    if mod_cursor {
+        if state.captured {
+            release(state, "mod cursor visible");
+        }
+        if HIDDEN_FOR_PAD.swap(false, Relaxed) {
+            window::hide_cursor(false);
+        }
+        return true;
+    }
+    if !keyboard_mouse {
+        release(state, "keyboard_mouse off");
+        // With keyboard and mouse off nothing locks the pointer, so nothing hid it: hide it here,
+        // once, so it does not sit over the picture while a pad plays.
+        if !HIDDEN_FOR_PAD.swap(true, Relaxed) {
+            window::hide_cursor(true);
+            tracing::info!("mouse: the pointer is hidden over the window, keyboard and mouse are off");
+        }
+        return false;
+    }
+    if HIDDEN_FOR_PAD.swap(false, Relaxed) {
+        window::hide_cursor(false);
+    }
+    true
+}
+
+fn look(state: &mut Capture, now: Instant) -> Option<u8> {
+    if !window::focused() {
+        release(state, "focus lost");
+        return None;
+    }
+    let wheel = window::take_wheel();
+    let mod_cursor = pengvin_loader::mods::is_active() && pengvin_loader::mods::cursor_visible();
+    if !allow_look(state, crate::settings::settings().keyboard_mouse, mod_cursor) {
+        return None;
+    }
+    let pointer = window::pointer()
+        .filter(|p| p.width >= 64 && p.height >= 64);
+    let Some(pointer) = pointer else {
+        release(state, "focus lost");
+        return None;
+    };
+    if pengvin_loader::mods::is_active() {
+        pengvin_loader::mods::set_pointer_abs(
+            pointer.x as f32,
+            pointer.y as f32,
+            pointer.width as f32,
+            pointer.height as f32,
+        );
+    }
+    let held = buttons(&pointer);
+    if mod_cursor {
+        if state.captured {
+            release(state, "mod cursor visible");
+        }
+        state.held = held;
+        state.wheel = state.wheel.saturating_add(wheel);
+        return Some(held);
+    }
+    layout_keys(state);
+    let inside = pointer.same_screen
+        && (0..pointer.width).contains(&pointer.x)
+        && (0..pointer.height).contains(&pointer.y);
+    if held & !state.held & 0b11 != 0 && inside {
+        WANTED.store(true, Relaxed);
+    }
+    state.held = held;
+    if !WANTED.load(Relaxed) {
+        release(state, "let go");
+        return None;
+    }
+    if !state.captured {
+        acquire(state, held);
+        tracing::info!(captured = true, "mouse look capture taken");
+    }
+    wheel_arrow(state, &pointer, now);
+    let (dx, dy) = motion(state, &pointer);
+    let suppressed = pengvin_loader::mods::is_active() && pengvin_loader::mods::mouse_suppressed();
+    let preview = pengvin_loader::keyboard_events::IN_SHOP_PREVIEW.load(Relaxed)
+        && pengvin_loader::keyboard_events::IN_MENU.load(Relaxed)
+        && !pengvin_loader::keyboard_events::IN_MAP.load(Relaxed)
+        && !in_wheel() && !state.wheel_free && !suppressed && !super::menu_mouse_step();
+    if preview != state.motion.preview.is_some() {
+        state.motion = Motion { preview: preview.then(super::Preview::default), ..Motion::default() };
+    }
+    if let Some(view) = &mut state.motion.preview {
+        view.move_by(dx, dy, super::sensitivity());
+    }
+    if (dx, dy) != (0, 0) && !state.wheel_free {
+        if !suppressed {
+            let (dx, dy) = (dx as f32, dy as f32);
+            state.motion.add(if preview { 0.0 } else { dx }, dy, now, true);
+            if in_wheel() && pengvin_loader::rico_enabled() {
+                let (_, half_w, half_h) = wheel_units(pointer.width as f32, pointer.height as f32);
+                let per = 1.0 / WHEEL_COUNTS_PER_HEIGHT;
+                state.wheel_ptr = (
+                    (state.wheel_ptr.0 + dx * per).clamp(-half_w, half_w),
+                    (state.wheel_ptr.1 + dy * per).clamp(-half_h, half_h),
+                );
+            }
+            route_motion(&mut state.minigame, dx, dy);
+        }
+        state.raw_delta.0 = state.raw_delta.0.saturating_add(dx);
+        state.raw_delta.1 = state.raw_delta.1.saturating_add(dy);
+    }
+    state.wheel = state.wheel.saturating_add(wheel);
+    Some(held)
+}
+
+/// How long after the first release hint the lock gives way: the hint takes effect at the window's
+/// next present, and the lock's end must come after it (a frame or two in play).
+const WHEEL_HINT_LEAD: Duration = Duration::from_millis(50);
+
+// Start the compositor's lead time on the first hint, even before the
+// title confirms the picker. A hold then pays no second delay.
+fn wheel_hint_ready(first: &mut Option<Instant>, now: Instant, confirmed: bool) -> bool {
+    let at = *first.get_or_insert(now);
+    confirmed && now.duration_since(at) >= WHEEL_HINT_LEAD
+}
+
+fn wheel_arrow(state: &mut Capture, pointer: &Pointer, now: Instant) {
+    // Not over the radio menu: the mouse picks nothing there.
+    let on = in_wheel() && pengvin_loader::rico_enabled() && !pengvin_loader::keyboard_events::radio_wheel_open();
+    if !on {
+        if state.wheel_hint.take().is_some() || state.wheel_free {
+            if state.wheel_free {
+                window::set_pointer_confined(false);
+            }
+            state.wheel_free = false;
+            state.wheel_stale = None;
+            window::set_pointer_locked(true);
+        }
+        return;
+    }
+    let (width, height) = (pointer.width as f32, pointer.height as f32);
+    let (unit, half_w, half_h) = wheel_units(width, height);
+    if !state.wheel_free {
+        let hint = (
+            f64::from(width / 2.0 + state.wheel_ptr.0 * unit),
+            f64::from(height / 2.0 + state.wheel_ptr.1 * unit),
+        );
+        if !window::set_cursor_position_hint(hint.0, hint.1) {
+            return;
+        }
+        let confirmed = pengvin_loader::keyboard_events::wheel_cursor_ready();
+        if wheel_hint_ready(&mut state.wheel_hint, now, confirmed)
+            && window::set_pointer_confined(true)
+        {
+            state.wheel_free = true;
+            state.wheel_stale = Some((pointer.x, pointer.y));
+            tracing::info!(
+                x = hint.0,
+                y = hint.1,
+                "mouse: the pointer shows over the weapon wheel, confined to the window"
+            );
+        }
+        return;
+    }
+    if !pointer.same_screen || state.wheel_stale == Some((pointer.x, pointer.y)) {
+        return;
+    }
+    state.wheel_stale = None;
+    state.wheel_ptr = (
+        ((pointer.x as f32 - width / 2.0) / unit).clamp(-half_w, half_w),
+        ((pointer.y as f32 - height / 2.0) / unit).clamp(-half_h, half_h),
+    );
+}
+
+pub(in crate::modules::gameinput) fn read(keys: &[KeyState]) -> PadState {
+    let mut state = lock(&CAPTURE);
+    let held = look(&mut state, Instant::now());
+    let driving = DRIVING.load(Relaxed);
+    let Some(held) = held else {
+        return pc_keyboard(keys, driving);
+    };
+    if pengvin_loader::mods::is_active() {
+        let raw = std::mem::take(&mut state.raw_delta);
+        let wheel = std::mem::take(&mut state.wheel);
+        if pengvin_loader::mods::mouse(held, raw, wheel)
+            || !crate::settings::settings().keyboard_mouse
+            || pengvin_loader::mods::mouse_suppressed()
+        {
+            return pc_keyboard(keys, driving);
+        }
+    }
+    let pressed = unblocked(&mut state.blocked, held);
+    pc_pad(keys, pressed, state.motion.last_stick, driving)
+}
+
+pub(in crate::modules::gameinput) fn read_native() -> NativeMouse {
+    let mut state = lock(&CAPTURE);
+    let Some(held) = look(&mut state, Instant::now()) else {
+        return NativeMouse::default();
+    };
+    let buttons = unblocked(&mut state.blocked, held);
+    if !in_minigame() {
+        state.minigame = None;
+    }
+    NativeMouse {
+        buttons,
+        wheel: std::mem::take(&mut state.wheel),
+        raw: std::mem::take(&mut state.raw_delta),
+        stick: [
+            state.motion.preview.as_ref().map_or(state.motion.last_stick[0], super::Preview::stick),
+            state.motion.last_stick[1],
+        ],
+    }
+}
+
+pub(in crate::modules::gameinput) fn sample_for_frame(base: PadState) -> PadState {
+    let mut state = lock(&CAPTURE);
+    if !state.captured || look(&mut state, Instant::now()).is_none() {
+        return base;
+    }
+    if pengvin_loader::mods::is_active() && pengvin_loader::mods::mouse_suppressed() {
+        return base;
+    }
+    frame_pad(&mut state.motion, base)
+}
+
+pub(in crate::modules::gameinput) fn wheel_pointer_stick(entering: bool) -> (f32, f32) {
+    let mut state = lock(&CAPTURE);
+    if entering {
+        state.wheel_ptr = pengvin_loader::keyboard_events::wheel_start_slot()
+            .and_then(|k| super::WHEEL_SLOTS.get(k))
+            .map(|(x, y)| (x + super::WHEEL_MIDDLE.0, y + super::WHEEL_MIDDLE.1))
+            .unwrap_or_default();
+    }
+    wheel_slot_stick(state.wheel_ptr)
+}
+
+// A physical claim ends the held sweep. Mouse motion alone does not
+// change the binding order, so pad_first cannot tell us when to resume.
+pub(in crate::modules::gameinput) fn release_preview(stand_in: &mut PadState) {
+    if let Some(view) = &mut lock(&CAPTURE).motion.preview {
+        *view = super::Preview::default();
+        stand_in.right_x = 0.0;
+    }
+}
+
+pub(in crate::modules::gameinput) fn minigame_stick() -> (f32, f32) {
+    minigame_edge(lock(&CAPTURE).minigame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hint_alone_never_unlocks_the_pointer_and_confirmation_does_not_restart_the_lead() {
+        let start = Instant::now();
+        let mut first = None;
+        for (ms, confirmed, ready) in [
+            (0, false, false),
+            (100, false, false), // tap longer than the compositor lead
+            (150, true, true),   // the picker appears on a hold
+        ] {
+            assert_eq!(wheel_hint_ready(&mut first, start + Duration::from_millis(ms), confirmed), ready);
+        }
+        let mut early = None;
+        assert!(!wheel_hint_ready(&mut early, start, true));
+        assert!(wheel_hint_ready(&mut early, start + WHEEL_HINT_LEAD, true));
+    }
+
+    #[test]
+    fn allow_look_releases_capture_when_keyboard_mouse_is_off() {
+        let mut active = Capture {
+            captured: true,
+            anchor: Some((10, 20)),
+            keys: 0b0101,
+            held: 0b0011,
+            ..Capture::default()
+        };
+        assert!(allow_look(&mut active, true, false));
+        assert!(active.captured);
+        assert_eq!(active.anchor, Some((10, 20)));
+
+        assert!(!allow_look(&mut active, false, false));
+        assert!(!active.captured);
+        assert_eq!(active.anchor, None);
+        assert_eq!(active.keys, 0b0101);
+        assert_eq!(active.held, 0b0011);
+
+        // When a mod requests a visible cursor, mouse polling stays enabled even with keyboard_mouse off,
+        // while releasing pointer lock so the title cannot hijack the cursor.
+        let mut locked = Capture {
+            captured: true,
+            anchor: Some((50, 60)),
+            ..Capture::default()
+        };
+        assert!(allow_look(&mut locked, false, true));
+        assert!(!locked.captured);
+        assert_eq!(locked.anchor, None);
+    }
+}
