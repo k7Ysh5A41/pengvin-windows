@@ -2908,14 +2908,20 @@ impl IndexedCompiler {
         Ok(Self { ctx, objects: fns.shader_objects, layout, identity })
     }
 
-    pub fn compile(&self, desc: &ShaderObjectDesc) -> Result<Vec<u8>, String> {
+    pub fn compile(&self, desc: &ShaderObjectDesc, trace: bool) -> Result<Vec<u8>, String> {
         let device = ShaderDevice {
             device: self.ctx.device,
             objects: &self.objects,
             set_layouts: std::slice::from_ref(&self.layout),
         };
         let shader = device.create(desc)?;
+        if trace {
+            eprintln!("Windows AMD isolated vkCreateShadersEXT OK pid={}", std::process::id());
+        }
         let result = device.binary(shader);
+        if trace && let Ok(bytes) = &result {
+            eprintln!("Windows AMD isolated vkGetShaderBinaryDataEXT OK pid={} bytes={}", std::process::id(), bytes.len());
+        }
         device.destroy(shader);
         result
     }
@@ -3552,6 +3558,22 @@ pub(crate) fn shader_target() -> pengvin_shader::Target {
     }
 }
 
+// The segmented RDNA2 translation of this tiled temporal shadow pass repeatedly
+// faults in the Windows AMD compiler, even with an isolated, validated module.
+// Use the existing control-flow and register optimizations at translation
+// time. The nvidia_shapes option is hashed per program and changes neither
+// the GPU type, subgroup width, address model nor the BVH implementation.
+#[cfg(any(windows, test))]
+pub(super) fn compact_shadow(id: u32, target: &pengvin_shader::Target) -> bool {
+    use pengvin_shader::{Addresses, Descriptors, HostGfx, RayNodes, Wave64};
+    id == 0xc62f8300
+        && target.gfx == HostGfx::Gfx10_3
+        && target.addresses == Addresses::Segmented
+        && target.descriptors == Descriptors::Indexed
+        && target.wave64 == Wave64::Native
+        && target.ray_nodes == RayNodes::Lowered
+}
+
 pub(crate) fn shader_options(
     code: &[u8],
     opts: &SpirvTranslateOptions,
@@ -3563,6 +3585,10 @@ pub(crate) fn shader_options(
     }
     let rq_null_tlas_counter = crate::d3d12x::rq_null_tlas::counter(&target);
     let id = pengvin_shader::spirv::program_id(code);
+    #[cfg(windows)]
+    if opts.stage == pengvin_shader::HwStage::Cs && compact_shadow(id, &target) {
+        target.nvidia_shapes = true;
+    }
     let rq_part_off = crate::d3d12x::rq_null_tlas::part_switch(&target, id);
     pengvin_shader::ShaderOptions {
         strip_custom_ext_for_validation,
@@ -4286,6 +4312,31 @@ mod tests {
     use crate::d3d12x::views::encode_gfx10_ssharp;
     use crate::vk::host::wave_lanes;
     use pengvin_shader::spirv::Wave64;
+
+    #[test]
+    fn compact_shadow_only_for_the_affected_segmented_target() {
+        use pengvin_shader::{Addresses, Descriptors, HostGfx, RayNodes, Target};
+        let base = Target {
+            gfx: HostGfx::Gfx10_3,
+            addresses: Addresses::Segmented,
+            descriptors: Descriptors::Indexed,
+            wave64: Wave64::Native,
+            ray_nodes: RayNodes::Lowered,
+            ..Target::default()
+        };
+        let program = 0xc62f8300;
+        assert!(compact_shadow(program, &base));
+        assert!(!compact_shadow(0xb5209f3b, &base));
+        for other in [
+            Target { gfx: HostGfx::Gfx11, ..base },
+            Target { descriptors: Descriptors::Raw, ..base },
+            Target { wave64: Wave64::Paired, ..base },
+            Target { addresses: Addresses::Rebased, ..base },
+            Target { ray_nodes: RayNodes::Structures, ..base },
+        ] {
+            assert!(!compact_shadow(program, &other));
+        }
+    }
 
     fn subgroups(stages: u32, min: u32, max: u32) -> VkPhysicalDeviceSubgroupSizeControlProperties {
         VkPhysicalDeviceSubgroupSizeControlProperties {

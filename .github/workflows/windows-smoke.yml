@@ -58,7 +58,7 @@ jobs:
           & "$root\Start-Faster.cmd" --cpu-only
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (!(Select-String -Quiet -Path "$root\logs\launch\WinCheck-*.log" -SimpleMatch 'large_mode=auto initial=4 tested=8')) { throw 'Adaptive shader test did not reach 8 helpers' }
-          foreach ($mark in 'Windows SPIRV-Tools validation / binary pipes OK','Windows isolated shader exit / no replay OK') {
+          foreach ($mark in 'Windows SPIRV-Tools validation / binary pipes OK','Windows isolated shader exit / no replay OK','Windows compact shadow isolation OK') {
             if (!(Select-String -Quiet -Path "$root\logs\launch\WinCheck-*.log" -SimpleMatch $mark)) { throw "Missing self-test marker $mark" }
           }
           if ($env:PENGVIN_WIN10_PARALLEL) { throw 'Shader setting leaked into parent' }

@@ -16,15 +16,26 @@ use crate::vk::ffi::VkShaderEXT;
 
 pub const DRIVER_COMMAND: &str = "--windows-shader-worker";
 const MAX_BYTES: usize = 64 << 20;
-const HELLO: &[u8; 4] = b"PVD2";
+const HELLO: &[u8; 4] = b"PVD3";
 // Outside the binary length range. Only confirmed access violations
 // after an isolated submission can be handled as a single failed job.
 const SUBMITTING: u32 = u32::MAX;
 const REJECTED: u32 = u32::MAX - 1;
 const ACCESS_VIOLATION: u32 = 0xc0000005;
 
-fn isolated_compute(stage: u32, words: usize) -> bool {
-    stage == crate::vk::ffi::VK_SHADER_STAGE_COMPUTE_BIT && words >= amd::EXTRA_LARGE
+// Keep the shadow job exclusive even when the new translation is much
+// smaller. Never pad the actual module or change the reported word count.
+fn admission_words(words: usize, shadow: bool) -> usize {
+    if shadow {
+        words.max(amd::EXTRA_LARGE)
+    } else {
+        words
+    }
+}
+
+fn isolated_compute(stage: u32, words: usize, shadow: bool) -> bool {
+    stage == crate::vk::ffi::VK_SHADER_STAGE_COMPUTE_BIT
+        && admission_words(words, shadow) >= amd::EXTRA_LARGE
 }
 
 // One Pass per step process. Never hold PROCESSES during compilation.
@@ -320,7 +331,12 @@ impl Pipe {
         Ok(pipe)
     }
 
-    fn request(&mut self, desc: &ShaderObjectDesc, words: &[u32]) -> io::Result<Vec<u8>> {
+    fn request(
+        &mut self,
+        desc: &ShaderObjectDesc,
+        words: &[u32],
+        shadow: bool,
+    ) -> io::Result<Vec<u8>> {
         let len = std::mem::size_of_val(words);
         if len == 0 || len > MAX_BYTES {
             return Err(io::Error::other("SPIR-V size outside pipe limits"));
@@ -335,6 +351,7 @@ impl Pipe {
             desc.next_stage,
             desc.flags,
             desc.required_subgroup_size.unwrap_or(0),
+            u32::from(shadow),
         ] {
             tx.write_all(&value.to_le_bytes())?;
         }
@@ -399,6 +416,7 @@ fn isolate_error(
     key: &[u8; 32],
     stage: u32,
     words: usize,
+    shadow: bool,
     error: &io::Error,
 ) -> String {
     let pid = pipe.as_ref().map_or(0, |p| p.pid);
@@ -406,7 +424,7 @@ fn isolate_error(
         "Windows shader helper pid={pid} stage={stage:#x} words={words} key={} stopped: {error}",
         super::super::hex(key)
     );
-    if isolated_compute(stage, words)
+    if isolated_compute(stage, words, shadow)
         && let Some(mut worker) = pipe.take()
     {
         let code = worker.finish();
@@ -448,10 +466,11 @@ fn exchange(
     expected: [u8; 32],
     desc: &ShaderObjectDesc,
     words: &[u32],
+    shadow: bool,
 ) -> io::Result<Vec<u8>> {
     // Very large stages get a clean driver instance and the entire pool.
     // Do not retry a failed driver call, even when it ran in isolation.
-    if words.len() >= amd::EXTRA_LARGE {
+    if admission_words(words.len(), shadow) >= amd::EXTRA_LARGE {
         drop(pipe.take());
     }
     if pipe.is_none() {
@@ -477,7 +496,7 @@ fn exchange(
         return Err(io::Error::other(why));
     }
     mark(Some((Instant::now(), desc.stage, words.len())));
-    let binary = pipe.request(desc, words);
+    let binary = pipe.request(desc, words, shadow);
     mark(None);
     binary
 }
@@ -486,6 +505,7 @@ pub(in crate::d3d12x) fn compile(
     vk: &VkBackend,
     desc: &ShaderObjectDesc,
     key: &[u8; 32],
+    shadow: bool,
 ) -> Result<Option<(VkShaderEXT, Vec<u8>)>, String> {
     if !ACTIVE.load(Ordering::Acquire) {
         return Ok(None);
@@ -494,13 +514,20 @@ pub(in crate::d3d12x) fn compile(
         return Ok(None);
     };
     let identity = vk.object_store.identity;
-    run_limited(words.len(), headroom, |pipe| {
+    run_limited(admission_words(words.len(), shadow), headroom, |pipe| {
         if let Some(why) = failure().or_else(|| blocked(key)) {
             return Err(why.to_owned());
         }
         let result = vk
             .compile_stage(words, || {
-                exchange(pipe, identity.device.1, fingerprint(identity), desc, words)
+                exchange(
+                    pipe,
+                    identity.device.1,
+                    fingerprint(identity),
+                    desc,
+                    words,
+                    shadow,
+                )
             })
             .and_then(|binary| {
                 if let Some(why) = failure() {
@@ -518,7 +545,13 @@ pub(in crate::d3d12x) fn compile(
         match result {
             Ok(made) => {
                 IMPORTS.fetch_add(1, Ordering::Relaxed);
-                if words.len() >= amd::EXTRA_LARGE {
+                if shadow {
+                    eprintln!(
+                        "Windows AMD shadow Cs-c62f8300 imported words={}",
+                        words.len()
+                    );
+                }
+                if admission_words(words.len(), shadow) >= amd::EXTRA_LARGE {
                     eprintln!(
                         "Windows AMD isolated import OK words={} key={}",
                         words.len(),
@@ -527,7 +560,14 @@ pub(in crate::d3d12x) fn compile(
                 }
                 Ok(Some(made))
             }
-            Err(error) => Err(isolate_error(pipe, key, desc.stage, words.len(), &error)),
+            Err(error) => Err(isolate_error(
+                pipe,
+                key,
+                desc.stage,
+                words.len(),
+                shadow,
+                &error,
+            )),
         }
     })
 }
@@ -573,14 +613,22 @@ pub fn serve() -> io::Result<()> {
         let next_stage = read_word(&mut rx)?;
         let flags = read_word(&mut rx)?;
         let subgroup = read_word(&mut rx)?;
+        let shadow = match read_word(&mut rx)? {
+            0 => false,
+            1 if stage == crate::vk::ffi::VK_SHADER_STAGE_COMPUTE_BIT => true,
+            _ => return Err(io::Error::other("invalid shader preparation mode")),
+        };
         let data = read_block(&mut rx, len as usize)?;
         let binary = if let Some(compiler) = &compiler {
             let original = data.len() / 4;
             let start = Instant::now();
-            let words = if isolated_compute(stage, original) {
-                // Start from the original patched module, not the output
-                // of the in-house SSA pass that failed on this workload.
-                let result = spirv_opt::optimize(&spirv_opt::path(), &data);
+            let words = if isolated_compute(stage, original, shadow) {
+                if shadow {
+                    eprintln!(
+                        "Windows AMD shadow Cs-c62f8300 compact translation words={original} previous=1285061"
+                    );
+                }
+                let result = spirv_opt::optimize(&spirv_opt::path(), &data, shadow);
                 let words = match result {
                     Ok(words) => words,
                     Err(error) => {
@@ -625,13 +673,14 @@ pub fn serve() -> io::Result<()> {
                 words
             };
             drop(data);
-            match compiler.compile(&ShaderObjectDesc {
+            let desc = ShaderObjectDesc {
                 stage,
                 next_stage,
                 flags,
                 required_subgroup_size: (subgroup != 0).then_some(subgroup),
                 code: ShaderCode::Spirv(&words),
-            }) {
+            };
+            match compiler.compile(&desc, isolated_compute(stage, original, shadow)) {
                 Ok(binary) => binary,
                 Err(why) => {
                     tx.write_all(&0u32.to_le_bytes())?;
@@ -646,7 +695,7 @@ pub fn serve() -> io::Result<()> {
                 // CPU smoke test: simulate a helper exiting mid-request.
                 return Ok(());
             }
-            if isolated_compute(stage, data.len() / 4) {
+            if isolated_compute(stage, data.len() / 4, shadow) {
                 // CPU test only. Return a simulated status, never cause a fault.
                 tx.write_all(&SUBMITTING.to_le_bytes())?;
                 tx.flush()?;
@@ -680,7 +729,7 @@ pub(super) fn check() -> io::Result<()> {
                 required_subgroup_size: Some(32),
                 code: ShaderCode::Spirv(&words),
             };
-            if pipe.request(&desc, &words)? != words[0].to_le_bytes().repeat(n) {
+            if pipe.request(&desc, &words, false)? != words[0].to_le_bytes().repeat(n) {
                 return Err(io::Error::other("shader pipe payload changed"));
             }
         }
@@ -692,7 +741,7 @@ pub(super) fn check() -> io::Result<()> {
         required_subgroup_size: None,
         code: ShaderCode::Spirv(&[1]),
     };
-    if a.request(&broken, &[1]).is_ok() || a.ready {
+    if a.request(&broken, &[1], false).is_ok() || a.ready {
         return Err(io::Error::other("unexpected helper EOF accepted"));
     }
     drop((a, b));
@@ -753,7 +802,8 @@ pub(super) fn check() -> io::Result<()> {
 
         // Verify that one isolated exit closes its pipe and only blocks
         // that stage. The next eight echo jobs must all be able to run.
-        let words = vec![0u32; amd::EXTRA_LARGE];
+        // The fault must be isolated even below the size threshold.
+        let words = [0u32; 32];
         let desc = ShaderObjectDesc {
             stage: crate::vk::ffi::VK_SHADER_STAGE_COMPUTE_BIT,
             next_stage: 0,
@@ -762,9 +812,9 @@ pub(super) fn check() -> io::Result<()> {
             code: ShaderCode::Spirv(&words),
         };
         let mut pipe = None;
-        let error = exchange(&mut pipe, 0, [0; 32], &desc, &words)
+        let error = exchange(&mut pipe, 0, [0; 32], &desc, &words, true)
             .expect_err("expected simulated helper exit");
-        let why = isolate_error(&mut pipe, &[1; 32], desc.stage, words.len(), &error);
+        let why = isolate_error(&mut pipe, &[1; 32], desc.stage, words.len(), true, &error);
         if pipe.is_some()
             || blocked(&[1; 32]) != Some(why.as_str())
             || blocked(&[2; 32]).is_some()
@@ -779,11 +829,16 @@ pub(super) fn check() -> io::Result<()> {
             return Err(io::Error::other("large stage admission exceeded budget"));
         }
         drop((first, second));
-        let isolated = SLOTS.acquire(1_285_061, max_large, || free);
-        if !SLOTS.full() {
-            return Err(io::Error::other("giant stage was not isolated"));
+        for size in [
+            admission_words(1_285_061, false),
+            admission_words(words.len(), true),
+        ] {
+            let _isolated = SLOTS.acquire(size, max_large, || free);
+            if !SLOTS.full() || SLOTS.load() != amd::MAX {
+                return Err(io::Error::other("isolated stage did not own the pool"));
+            }
         }
-        drop(isolated);
+        eprintln!("Windows compact shadow isolation OK");
     }
     eprintln!(
         "Windows shader test: large_mode={} initial={initial} tested={width}",
@@ -806,7 +861,9 @@ pub(super) fn check() -> io::Result<()> {
                             required_subgroup_size: Some(32),
                             code: ShaderCode::Spirv(&words),
                         };
-                        if exchange(pipe, 0, [0; 32], &desc, &words).ok().as_deref()
+                        if exchange(pipe, 0, [0; 32], &desc, &words, false)
+                            .ok()
+                            .as_deref()
                             != Some([3, 2, 35, 7, 10, 255, 0, 0].as_slice())
                         {
                             return;

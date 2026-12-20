@@ -9,7 +9,7 @@ pub(super) fn path() -> std::path::PathBuf {
     pengvin_core::paths::home().join("deps/spirv-tools/spirv-opt.exe")
 }
 
-pub(super) fn optimize(tool: &Path, input: &[u8]) -> io::Result<Vec<u32>> {
+pub(super) fn optimize(tool: &Path, input: &[u8], compact_shadow: bool) -> io::Result<Vec<u32>> {
     let mut cmd = Command::new(tool);
     #[cfg(windows)]
     {
@@ -18,12 +18,17 @@ pub(super) fn optimize(tool: &Path, input: &[u8]) -> io::Result<Vec<u32>> {
     }
     // No relaxed math, loop unrolling or binding changes. Validate the
     // input and each pass. A rejected module never goes to the driver.
-    let mut child = cmd
-        .args([
-            "--target-env=vulkan1.4",
-            "--scalar-block-layout",
-            "--preserve-bindings",
-            "--preserve-spec-constants",
+    cmd.args([
+        "--target-env=vulkan1.4",
+        "--scalar-block-layout",
+        "--preserve-bindings",
+        "--preserve-spec-constants",
+    ]);
+    // The compact shadow translation already promotes registers across
+    // basic blocks. Rewriting SSA again grew the old module by 128417
+    // words. Only renumber IDs here, preserving its control flow.
+    if !compact_shadow {
+        cmd.args([
             "--eliminate-dead-branches",
             "--merge-blocks",
             "--eliminate-local-single-block",
@@ -31,12 +36,10 @@ pub(super) fn optimize(tool: &Path, input: &[u8]) -> io::Result<Vec<u32>> {
             "--ssa-rewrite",
             "--eliminate-dead-code-aggressive",
             "--cfg-cleanup",
-            "--compact-ids",
-            "--validate-after-all",
-            "-o",
-            "-",
-            "-",
-        ])
+        ]);
+    }
+    let mut child = cmd
+        .args(["--compact-ids", "--validate-after-all", "-o", "-", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -112,15 +115,17 @@ pub(super) fn check(tool: &Path) -> io::Result<()> {
         0x10038,
     ];
     let input: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
-    let result = optimize(tool, &input)?;
-    if result[3] >= words[3] {
-        return Err(io::Error::other("SPIRV-Tools did not compact the IDs"));
-    }
-    if !matches!(optimize(tool, &input[..input.len()-4]), Err(e) if e.kind() == io::ErrorKind::InvalidData)
-    {
-        return Err(io::Error::other(
-            "incomplete SPIR-V did not produce a validation error",
-        ));
+    for shadow in [false, true] {
+        let result = optimize(tool, &input, shadow)?;
+        if result[3] >= words[3] || (shadow && result.len() != words.len()) {
+            return Err(io::Error::other("unexpected SPIRV-Tools compaction"));
+        }
+        if !matches!(optimize(tool, &input[..input.len()-4], shadow), Err(e) if e.kind() == io::ErrorKind::InvalidData)
+        {
+            return Err(io::Error::other(
+                "incomplete SPIR-V did not produce a validation error",
+            ));
+        }
     }
     Ok(())
 }

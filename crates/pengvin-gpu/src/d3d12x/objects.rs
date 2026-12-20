@@ -367,6 +367,11 @@ impl Registry {
 }
 
 pub(crate) trait Maker {
+    #[cfg(windows)]
+    fn compact_shadow(&self) -> bool {
+        false
+    }
+
     fn device(&self) -> Option<&backend::VkBackend> {
         None
     }
@@ -546,7 +551,7 @@ fn stage_in(
                 let desc = input.desc(ShaderCode::Spirv(words));
                 #[cfg(windows)]
                 if let Some(vk) = maker.device()
-                    && let Some((shader, binary)) = super::precompile::windows::driver::compile(vk, &desc, &spirv_key)?
+                    && let Some((shader, binary)) = super::precompile::windows::driver::compile(vk, &desc, &spirv_key, maker.compact_shadow())?
                 {
                     return Ok((shader, Some(binary)));
                 }

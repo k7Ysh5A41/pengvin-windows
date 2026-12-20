@@ -1088,7 +1088,7 @@ impl PipelineState {
                 let options = backend::shader_options(&code, &opts, false);
                 opts.native_override = Some(super::native::lighting_outputs(&code, &options)?);
             }
-            let maker = ComputeMaker { vk, refused_code: Cell::new(false) };
+            let maker = ComputeMaker { vk, program: pengvin_shader::spirv::program_id(&code), refused_code: Cell::new(false) };
             let stage = try_compute(&maker, &code, &opts, &mut |_| {}).ok()?;
             let bound = Bound::compute(stage.object).ok()?.of_programs([id, 0, 0, 0]);
             Some(Binding::new(bound, None))
@@ -2203,11 +2203,17 @@ pub(crate) fn compute_stage_input(vk: &backend::VkBackend, cs: &NativeProgram, c
 }
 
 struct ComputeMaker<'a> {
+    program: u32,
     vk: &'a backend::VkBackend,
     refused_code: Cell<bool>,
 }
 
 impl objects::Maker for ComputeMaker<'_> {
+    #[cfg(windows)]
+    fn compact_shadow(&self) -> bool {
+        backend::compact_shadow(self.program, &backend::shader_target())
+    }
+
     fn device(&self) -> Option<&backend::VkBackend> {
         Some(self.vk)
     }
@@ -2231,7 +2237,7 @@ fn make_compute(
     opts: &mut SpirvTranslateOptions,
     seen: &mut dyn FnMut(ComputeStep<'_>),
 ) -> Result<MadeStage, Refusal> {
-    let maker = ComputeMaker { vk, refused_code: Cell::new(false) };
+    let maker = ComputeMaker { vk, program: pengvin_shader::spirv::program_id(code), refused_code: Cell::new(false) };
     let result = try_compute(&maker, code, opts, seen);
     if !maker.refused_code.get() || opts.variants.is_some() {
         return result;
@@ -2254,7 +2260,7 @@ fn try_compute(
     seen: &mut dyn FnMut(ComputeStep<'_>),
 ) -> Result<MadeStage, Refusal> {
     let vk = maker.vk;
-    let program = pengvin_shader::spirv::program_id(code);
+    let program = maker.program;
     let name = || format!("Cs-{program:08x}");
     let input = compute_input(vk, code, opts);
     let _naming = backend::naming(|| format!("key={} programs=Cs:{program:08x}", crate::d3d12x::precompile::hex(&input.translation)));
